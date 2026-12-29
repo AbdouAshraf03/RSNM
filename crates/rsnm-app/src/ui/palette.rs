@@ -70,6 +70,7 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                 .show(ui, |ui| {
                     let query = app.module_search.trim().to_lowercase();
                     let templates = app.palette.clone();
+                    let mut total_matches = 0usize;
 
                     for (idx, category) in [
                         ModuleCategory::AppDebug,
@@ -79,6 +80,22 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                     .iter()
                     .enumerate()
                     {
+                        let matching: Vec<&PaletteTemplate> = templates
+                            .iter()
+                            .filter(|t| t.category == *category)
+                            .filter(|tpl| {
+                                query.is_empty()
+                                    || tpl.name.to_lowercase().contains(&query)
+                                    || tpl.badge.to_lowercase().contains(&query)
+                                    || tpl.default_command.to_lowercase().contains(&query)
+                            })
+                            .collect();
+
+                        if !query.is_empty() && matching.is_empty() {
+                            continue;
+                        }
+                        total_matches += matching.len();
+
                         let collapsed = app.collapsed_sections[idx];
                         let header_resp = ui.horizontal(|ui| {
                             ui.label(
@@ -112,19 +129,29 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
 
                         if !collapsed {
                             ui.add_space(4.0);
-                            for tpl in templates.iter().filter(|t| t.category == *category) {
-                                if !query.is_empty()
-                                    && !tpl.name.to_lowercase().contains(&query)
-                                    && !tpl.badge.to_lowercase().contains(&query)
-                                    && !tpl.default_command.to_lowercase().contains(&query)
-                                {
-                                    continue;
-                                }
+                            for tpl in matching {
                                 render_palette_card(app, ui, tpl);
                                 ui.add_space(4.0);
                             }
                         }
                         ui.add_space(10.0);
+                    }
+
+                    if total_matches == 0 && !query.is_empty() {
+                        egui::Frame::NONE
+                            .fill(theme::SURFACE_LOWEST)
+                            .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("No matching modules")
+                                            .font(theme::ui_font(12.0))
+                                            .color(theme::ON_SURFACE_MUTED),
+                                    );
+                                });
+                            });
                     }
                 });
         });

@@ -65,15 +65,39 @@ impl ToolchainManager {
                 } else {
                     "Portable".to_owned()
                 };
+                let path = entry.path();
+                let disk_size_bytes = dir_size_bytes(&path);
                 out.push(InstalledToolchain {
                     kind,
                     version,
-                    root_path: entry.path().display().to_string(),
+                    root_path: path.display().to_string(),
                     source,
+                    disk_size_bytes,
                 });
             }
         }
         out
+    }
+
+    /// Clears a cached portable toolchain directory (or all toolchains if `kind` is `None`)
+    /// and returns total bytes reclaimed.
+    pub fn clear_cache(&self, kind: Option<ToolchainKind>) -> Result<u64> {
+        let mut freed = 0u64;
+        let targets: Vec<PathBuf> = match kind {
+            Some(k) => vec![self.paths.toolchains_dir.join(k.slug())],
+            None => ToolchainKind::ALL
+                .iter()
+                .map(|k| self.paths.toolchains_dir.join(k.slug()))
+                .collect(),
+        };
+        for dir in targets {
+            if dir.exists() {
+                freed = freed.saturating_add(dir_size_bytes(&dir));
+                std::fs::remove_dir_all(&dir)
+                    .with_context(|| format!("failed to remove cached dir {}", dir.display()))?;
+            }
+        }
+        Ok(freed)
     }
 
     /// Finds an already cached portable root for `kind` (matching `version` if non-empty, or any cached version).
@@ -488,6 +512,22 @@ fn is_system_dir(path: &Path) -> bool {
         s.as_str(),
         "/" | "/usr" | "/usr/local" | "/bin" | "/sbin" | "c:\\windows" | "c:\\windows\\system32"
     )
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&path));
+        } else if let Ok(meta) = entry.metadata() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
 }
 
 #[cfg(test)]

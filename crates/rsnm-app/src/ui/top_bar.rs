@@ -13,7 +13,7 @@ use crate::theme;
 pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
     let total_width = ui.available_width();
     let show_presets = total_width >= 980.0;
-    let show_cluster_pill = total_width >= 1180.0;
+    let show_cluster_pill = total_width >= 1320.0;
 
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -41,15 +41,19 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
 
         vertical_divider(ui, 18.0);
 
-        // Project Selector Pill
+        // Project Selector Dropdown (TC-HDR-01)
+        let current_project = app.graph.project_name.clone();
+        let project_names: Vec<String> = app.saved_projects.keys().cloned().collect();
+        let mut switch_to: Option<String> = None;
+
         egui::Frame::NONE
             .fill(theme::SURFACE_CONTAINER)
             .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
             .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 4))
+            .inner_margin(Margin::symmetric(6, 2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                     let dot_col = if app.snapshot.session_active {
                         theme::STATUS_RUNNING
@@ -57,14 +61,27 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                         theme::PRIMARY
                     };
                     ui.painter().circle_filled(dot_r.center(), 3.5, dot_col);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.graph.project_name)
-                            .font(theme::mono_font(12.0))
-                            .frame(false)
-                            .desired_width(96.0),
-                    );
+                    egui::ComboBox::from_id_salt("project-switcher")
+                        .selected_text(
+                            RichText::new(&current_project)
+                                .font(theme::mono_font(12.0))
+                                .color(theme::ON_SURFACE),
+                        )
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for name in &project_names {
+                                let selected = name == &current_project;
+                                if ui.selectable_label(selected, name).clicked() && !selected {
+                                    switch_to = Some(name.clone());
+                                }
+                            }
+                        });
                 });
             });
+
+        if let Some(target_proj) = switch_to {
+            app.switch_project(&target_proj);
+        }
 
         // Segmented Preset Pills (responsive, hidden on narrow tiled windows < 980px)
         if show_presets {

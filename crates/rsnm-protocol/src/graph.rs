@@ -164,6 +164,14 @@ pub struct ModuleInstance {
     #[serde(default)]
     pub required_toolchain: Option<ToolchainKind>,
     #[serde(default)]
+    pub sdk_version: String,
+    #[serde(default = "default_true")]
+    pub isolated_cache: bool,
+    #[serde(default = "default_cpu_limit")]
+    pub cpu_limit_pct: u8,
+    #[serde(default)]
+    pub ram_limit_mb: u64,
+    #[serde(default)]
     pub requires_gpu: bool,
     #[serde(default)]
     pub ports: Vec<PortMapping>,
@@ -183,6 +191,14 @@ pub struct ModuleInstance {
 
 fn default_working_dir() -> String {
     ".".to_owned()
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_cpu_limit() -> u8 {
+    100
 }
 
 impl ModuleInstance {
@@ -247,7 +263,78 @@ impl MeshGraph {
                 edge.to_node_id = target_node_id.clone();
             }
         }
+        self.auto_wire_edges();
         true
+    }
+
+    /// Automatically creates missing tunnel edges between compatible modules placed on distinct nodes
+    /// (e.g., `IdeEditor` on Node A <-> `AndroidEmulator` on Node B creates `ADB :5555 → Local`).
+    pub fn auto_wire_edges(&mut self) {
+        let mut new_edges = Vec::new();
+        for consumer in &self.modules {
+            for provider in &self.modules {
+                if consumer.id == provider.id
+                    || consumer.assigned_node_id == provider.assigned_node_id
+                {
+                    continue;
+                }
+                let maybe_rule = match (consumer.kind, provider.kind) {
+                    (ModuleKind::IdeEditor, ModuleKind::AndroidEmulator) => Some((
+                        "ADB :5555 → Local",
+                        TunnelProtocol::Adb,
+                        TunnelDirection::LocalForward,
+                        5555u16,
+                    )),
+                    (ModuleKind::IdeEditor, ModuleKind::RemoteLlmServer) => Some((
+                        "LLM API :11434",
+                        TunnelProtocol::AiApi,
+                        TunnelDirection::LocalForward,
+                        11434u16,
+                    )),
+                    (ModuleKind::RemoteLlmServer, ModuleKind::GpuRpcWorker) => Some((
+                        "GPU RPC :50052",
+                        TunnelProtocol::LlamaRpc,
+                        TunnelDirection::PeerToPeer,
+                        50052u16,
+                    )),
+                    (
+                        ModuleKind::IdeEditor | ModuleKind::BackendServer | ModuleKind::BuildCompiler,
+                        ModuleKind::PortableService,
+                    ) => Some((
+                        "Service :5432",
+                        TunnelProtocol::Tcp,
+                        TunnelDirection::LocalForward,
+                        provider.primary_port().unwrap_or(5432),
+                    )),
+                    _ => None,
+                };
+
+                if let Some((label, protocol, direction, default_port)) = maybe_rule {
+                    let already_exists = self.edges.iter().any(|e| {
+                        e.from_module_id == consumer.id && e.to_module_id == provider.id
+                    }) || new_edges.iter().any(|e: &TunnelEdge| {
+                        e.from_module_id == consumer.id && e.to_module_id == provider.id
+                    });
+                    if !already_exists {
+                        let port = provider.primary_port().unwrap_or(default_port);
+                        new_edges.push(TunnelEdge {
+                            id: format!("edge-auto-{}-{}", consumer.id, provider.id),
+                            from_node_id: consumer.assigned_node_id.clone(),
+                            to_node_id: provider.assigned_node_id.clone(),
+                            from_module_id: consumer.id.clone(),
+                            to_module_id: provider.id.clone(),
+                            label: label.to_owned(),
+                            protocol,
+                            direction,
+                            local_port: port,
+                            remote_port: port,
+                            active: false,
+                        });
+                    }
+                }
+            }
+        }
+        self.edges.extend(new_edges);
     }
 }
 

@@ -8,6 +8,8 @@ mod icons;
 mod state;
 mod theme;
 mod ui;
+#[cfg(test)]
+mod ui_test_matrix;
 
 use anyhow::{Context, Result};
 use tracing_subscriber::EnvFilter;

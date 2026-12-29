@@ -13,8 +13,9 @@ use rsnm_node::{
 };
 use rsnm_protocol::{
     ActiveTunnelInfo, ExecutionStep, HardwareTelemetry, LogEvent, LogStream, MeshGraph,
-    ModuleCategory, NodeConnectionState, NodeId, OsKind, ProvisionStrategy, ResourceLimits,
-    SyncTarget, ToolchainKind, TunnelDirection, choose_provision_strategy, plan_execution,
+    ModuleCategory, NodeConnectionState, NodeId, OsKind, ProvisionProgress, ProvisionStage,
+    ProvisionStrategy, ResourceLimits, SyncTarget, ToolchainKind, TunnelDirection,
+    choose_provision_strategy, plan_execution,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,7 @@ pub struct ControllerSnapshot {
     pub discovered_peers: Vec<DiscoveredPeer>,
     pub active_tunnels: Vec<ActiveTunnelInfo>,
     pub running_modules: HashSet<String>,
+    pub provision_status: HashMap<(NodeId, ToolchainKind), ProvisionProgress>,
     pub session_active: bool,
     pub banner_message: Option<String>,
 }
@@ -67,6 +69,10 @@ pub enum ControllerCommand {
         node_id: NodeId,
         kind: ToolchainKind,
         version: String,
+    },
+    ClearCache {
+        node_id: NodeId,
+        kind: Option<ToolchainKind>,
     },
     SyncWorkspace {
         node_id: NodeId,
@@ -113,25 +119,26 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| format!("Local — {}", OsKind::current().short_label()));
 
-    // Bind embedded local agent to an ephemeral port (or default 47470 if free).
-    let bind_addr = if std::net::UdpSocket::bind(("0.0.0.0", rsnm_node::DEFAULT_QUIC_PORT)).is_ok()
-    {
-        SocketAddr::from(([0, 0, 0, 0], rsnm_node::DEFAULT_QUIC_PORT))
-    } else {
-        SocketAddr::from(([0, 0, 0, 0], 0))
-    };
-
-    let config = NodeConfig {
-        display_name: hostname.clone(),
-        bind_addr,
-        pairing_token: DEFAULT_PAIRING_TOKEN.to_owned(),
-        paths,
-        enable_mdns: true,
-    };
-
+    // Attempt default QUIC port 47470 directly, falling back atomically to an ephemeral port (no TOCTOU race).
     let agent = {
         let _guard = runtime.enter();
-        NodeAgent::start(config)?
+        let primary_cfg = NodeConfig {
+            display_name: hostname.clone(),
+            bind_addr: SocketAddr::from(([0, 0, 0, 0], rsnm_node::DEFAULT_QUIC_PORT)),
+            pairing_token: DEFAULT_PAIRING_TOKEN.to_owned(),
+            paths: paths.clone(),
+            enable_mdns: !cfg!(test),
+        };
+        match NodeAgent::start(primary_cfg) {
+            Ok(a) => a,
+            Err(_) => NodeAgent::start(NodeConfig {
+                display_name: hostname.clone(),
+                bind_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+                pairing_token: DEFAULT_PAIRING_TOKEN.to_owned(),
+                paths,
+                enable_mdns: !cfg!(test),
+            })?,
+        }
     };
     let agent = Arc::new(agent);
 
@@ -160,12 +167,15 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
         discovered_peers: Vec::new(),
         active_tunnels: Vec::new(),
         running_modules: HashSet::new(),
+        provision_status: HashMap::new(),
         session_active: false,
         banner_message: None,
     };
 
     let (snap_tx, snap_rx) = watch::channel(initial_snapshot);
     let peers: Arc<Mutex<HashMap<NodeId, (PeerClient, String)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let peer_configs: Arc<Mutex<HashMap<NodeId, (SocketAddr, String)>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     // Forward local agent logs into the GUI log channel.
@@ -187,11 +197,13 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
         });
     }
 
-    // Periodic 2-second telemetry & tunnel state aggregator.
+    // Periodic 2-second telemetry, tunnel state aggregator, and automatic peer reconnect.
     {
         let agent_c = Arc::clone(&agent);
         let peers_c = Arc::clone(&peers);
+        let peer_cfgs_c = Arc::clone(&peer_configs);
         let snap_tx_c = snap_tx.clone();
+        let log_tx_c = log_tx.clone();
         let cancel_c = cancel.clone();
         let local_id_c = local_id.clone();
 
@@ -215,13 +227,23 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
                         };
 
                         let mut remote_tels = Vec::with_capacity(peer_entries.len());
+                        let mut disconnected_slots = Vec::new();
                         for (slot_id, client) in peer_entries {
-                            match client.get_telemetry().await {
-                                Ok(tel) => remote_tels.push((slot_id, Ok(tel))),
-                                Err(_) => remote_tels.push((slot_id, Err(()))),
+                            match tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                client.get_telemetry(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tel)) => remote_tels.push((slot_id, Ok(tel))),
+                                _ => {
+                                    disconnected_slots.push(slot_id.clone());
+                                    remote_tels.push((slot_id, Err(())));
+                                }
                             }
                         }
 
+                        // Publish live state & Crimson `Error` for disconnected peers IMMEDIATELY.
                         snap_tx_c.send_modify(|snap| {
                             snap.telemetry.insert(local_id_c.clone(), local_tel);
                             snap.peer_states.insert(local_id_c.clone(), NodeConnectionState::Ready);
@@ -239,11 +261,43 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
                                         snap.peer_states.insert(slot_id, NodeConnectionState::Ready);
                                     }
                                     Err(()) => {
-                                        snap.peer_states.insert(slot_id, NodeConnectionState::Offline);
+                                        snap.peer_states.insert(slot_id, NodeConnectionState::Error);
                                     }
                                 }
                             }
                         });
+
+                        // Attempt automatic background reconnect for any dropped peer.
+                        if !disconnected_slots.is_empty() {
+                            let cfgs: Vec<(NodeId, SocketAddr, String)> = {
+                                let guard = peer_cfgs_c.lock().await;
+                                disconnected_slots
+                                    .iter()
+                                    .filter_map(|id| guard.get(id).map(|(a, t)| (id.clone(), *a, t.clone())))
+                                    .collect()
+                            };
+                            for (slot_id, addr, token) in cfgs {
+                                if let Ok(Ok(new_client)) = tokio::time::timeout(
+                                    Duration::from_millis(1500),
+                                    agent_c.connect_peer(addr, &token),
+                                )
+                                .await
+                                {
+                                    new_client.spawn_log_subscriber(log_tx_c.clone(), cancel_c.clone());
+                                    if let Ok(tel) = new_client.get_telemetry().await {
+                                        {
+                                            let mut guard = peers_c.lock().await;
+                                            guard.insert(slot_id.clone(), (new_client, token));
+                                        }
+                                        snap_tx_c.send_modify(|snap| {
+                                            snap.peer_names.insert(slot_id.clone(), tel.hostname.clone());
+                                            snap.telemetry.insert(slot_id.clone(), tel);
+                                            snap.peer_states.insert(slot_id, NodeConnectionState::Ready);
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -254,6 +308,7 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
     {
         let agent_c = Arc::clone(&agent);
         let peers_c = Arc::clone(&peers);
+        let peer_cfgs_c = Arc::clone(&peer_configs);
         let snap_tx_c = snap_tx.clone();
         let log_tx_c = log_tx.clone();
         let cancel_c = cancel.clone();
@@ -285,6 +340,7 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
                             cmd,
                             &agent_c,
                             &peers_c,
+                            &peer_cfgs_c,
                             &snap_tx_c,
                             &log_tx_c,
                             &cancel_c,
@@ -307,6 +363,7 @@ async fn handle_command(
     cmd: ControllerCommand,
     agent: &Arc<NodeAgent>,
     peers: &Arc<Mutex<HashMap<NodeId, (PeerClient, String)>>>,
+    peer_configs: &Arc<Mutex<HashMap<NodeId, (SocketAddr, String)>>>,
     snap_tx: &watch::Sender<ControllerSnapshot>,
     log_tx: &mpsc::Sender<LogEvent>,
     cancel: &CancellationToken,
@@ -335,7 +392,11 @@ async fn handle_command(
 
                     {
                         let mut guard = peers.lock().await;
-                        guard.insert(target_id.clone(), (client.clone(), token));
+                        guard.insert(target_id.clone(), (client.clone(), token.clone()));
+                    }
+                    {
+                        let mut cfg_guard = peer_configs.lock().await;
+                        cfg_guard.insert(target_id.clone(), (sock_addr, token));
                     }
 
                     snap_tx.send_modify(|s| {
@@ -470,7 +531,7 @@ async fn handle_command(
                         .await;
                     }
                     ExecutionStep::EnsureToolchain { node_id, toolchain } => {
-                        ensure_toolchain_smart(&node_id, toolchain, "", agent, peers, log_tx).await;
+                        ensure_toolchain_smart(&node_id, toolchain, "", agent, peers, snap_tx, log_tx).await;
                     }
                     ExecutionStep::StartModule {
                         node_id,
@@ -600,7 +661,34 @@ async fn handle_command(
             kind,
             version,
         } => {
-            ensure_toolchain_smart(&node_id, kind, &version, agent, peers, log_tx).await;
+            ensure_toolchain_smart(&node_id, kind, &version, agent, peers, snap_tx, log_tx).await;
+        }
+        ControllerCommand::ClearCache { node_id, kind } => {
+            let res = if node_id == local_slot {
+                agent.toolchains().clear_cache(kind)
+            } else {
+                let peer_opt = {
+                    let guard = peers.lock().await;
+                    guard.get(&node_id).map(|(c, _)| c.clone())
+                };
+                match peer_opt {
+                    Some(peer) => peer.clear_cache(kind).await,
+                    None => Err(anyhow::anyhow!("node '{node_id}' is offline")),
+                }
+            };
+            match res {
+                Ok(freed) => {
+                    let mb = freed as f64 / (1024.0 * 1024.0);
+                    snap_tx.send_modify(|s| {
+                        s.banner_message = Some(format!("Cleared toolchain cache ({mb:.2} MB freed)"));
+                    });
+                }
+                Err(err) => {
+                    snap_tx.send_modify(|s| {
+                        s.banner_message = Some(format!("Clear cache failed: {err}"));
+                    });
+                }
+            }
         }
         ControllerCommand::SyncWorkspace {
             node_id,
@@ -677,29 +765,59 @@ async fn ensure_toolchain_smart(
     version: &str,
     agent: &Arc<NodeAgent>,
     peers: &Arc<Mutex<HashMap<NodeId, (PeerClient, String)>>>,
+    snap_tx: &watch::Sender<ControllerSnapshot>,
     log_tx: &mpsc::Sender<LogEvent>,
 ) {
+    snap_tx.send_modify(|s| {
+        s.provision_status.insert(
+            (node_id.clone(), kind),
+            ProvisionProgress {
+                toolchain: kind,
+                strategy: ProvisionStrategy::UseCached {
+                    path: String::new(),
+                },
+                stage: ProvisionStage::Downloading,
+                bytes_transferred: 0,
+                total_bytes: None,
+                message: format!("Provisioning {}...", kind.display_name()),
+            },
+        );
+    });
+
     let local_slot = NodeId::new("node-local");
     if node_id == &local_slot {
         match agent.toolchains().ensure_toolchain(kind, version).await {
-            Ok(prog) => emit_ui_log(
-                log_tx,
-                node_id,
-                agent.display_name(),
-                "toolchain",
-                kind.slug(),
-                ModuleCategory::PortableRuntime,
-                prog.message,
-            ),
-            Err(err) => emit_ui_log(
-                log_tx,
-                node_id,
-                agent.display_name(),
-                "toolchain",
-                kind.slug(),
-                ModuleCategory::PortableRuntime,
-                format!("Local toolchain provisioning skipped/failed: {err}"),
-            ),
+            Ok(prog) => {
+                snap_tx.send_modify(|s| {
+                    s.provision_status.insert((node_id.clone(), kind), prog.clone());
+                });
+                emit_ui_log(
+                    log_tx,
+                    node_id,
+                    agent.display_name(),
+                    "toolchain",
+                    kind.slug(),
+                    ModuleCategory::PortableRuntime,
+                    prog.message,
+                );
+            }
+            Err(err) => {
+                snap_tx.send_modify(|s| {
+                    if let Some(p) = s.provision_status.get_mut(&(node_id.clone(), kind)) {
+                        p.stage = ProvisionStage::Failed;
+                        p.message = err.to_string();
+                    }
+                });
+                emit_ui_log(
+                    log_tx,
+                    node_id,
+                    agent.display_name(),
+                    "toolchain",
+                    kind.slug(),
+                    ModuleCategory::PortableRuntime,
+                    format!("Local toolchain provisioning skipped/failed: {err}"),
+                );
+            }
         }
         return;
     }
@@ -716,6 +834,21 @@ async fn ensure_toolchain_smart(
     if let Ok(existing) = peer.list_toolchains().await
         && existing.iter().any(|t| t.kind == kind)
     {
+        snap_tx.send_modify(|s| {
+            s.provision_status.insert(
+                (node_id.clone(), kind),
+                ProvisionProgress {
+                    toolchain: kind,
+                    strategy: ProvisionStrategy::UseCached {
+                        path: "~/.rsnm/toolchains".to_owned(),
+                    },
+                    stage: ProvisionStage::Ready,
+                    bytes_transferred: 0,
+                    total_bytes: Some(0),
+                    message: "Cached".to_owned(),
+                },
+            );
+        });
         emit_ui_log(
             log_tx,
             node_id,
@@ -742,6 +875,11 @@ async fn ensure_toolchain_smart(
             version: ver, ..
         } => {
             if let Some(sdk) = local_sdk {
+                snap_tx.send_modify(|s| {
+                    if let Some(p) = s.provision_status.get_mut(&(node_id.clone(), kind)) {
+                        p.stage = ProvisionStage::SyncingFromPeer;
+                    }
+                });
                 emit_ui_log(
                     log_tx,
                     node_id,
@@ -761,29 +899,46 @@ async fn ensure_toolchain_smart(
                     version: format!("synced-{ver}"),
                 };
                 match peer.sync_directory(&sdk.root_dir, target).await {
-                    Ok(stats) => emit_ui_log(
-                        log_tx,
-                        node_id,
-                        &peer.remote_peer().hostname,
-                        "toolchain",
-                        kind.slug(),
-                        ModuleCategory::PortableRuntime,
-                        format!(
-                            "Synced {} to remote cache ({} files, {} bytes)",
-                            kind.display_name(),
-                            stats.files_updated,
-                            stats.bytes_sent
-                        ),
-                    ),
-                    Err(err) => emit_ui_log(
-                        log_tx,
-                        node_id,
-                        &peer.remote_peer().hostname,
-                        "toolchain",
-                        kind.slug(),
-                        ModuleCategory::PortableRuntime,
-                        format!("Same-OS SDK sync failed: {err}"),
-                    ),
+                    Ok(stats) => {
+                        snap_tx.send_modify(|s| {
+                            if let Some(p) = s.provision_status.get_mut(&(node_id.clone(), kind)) {
+                                p.stage = ProvisionStage::Ready;
+                                p.bytes_transferred = stats.bytes_sent;
+                                p.message = "Cached (Peer Sync)".to_owned();
+                            }
+                        });
+                        emit_ui_log(
+                            log_tx,
+                            node_id,
+                            &peer.remote_peer().hostname,
+                            "toolchain",
+                            kind.slug(),
+                            ModuleCategory::PortableRuntime,
+                            format!(
+                                "Synced {} to remote cache ({} files, {} bytes)",
+                                kind.display_name(),
+                                stats.files_updated,
+                                stats.bytes_sent
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        snap_tx.send_modify(|s| {
+                            if let Some(p) = s.provision_status.get_mut(&(node_id.clone(), kind)) {
+                                p.stage = ProvisionStage::Failed;
+                                p.message = err.to_string();
+                            }
+                        });
+                        emit_ui_log(
+                            log_tx,
+                            node_id,
+                            &peer.remote_peer().hostname,
+                            "toolchain",
+                            kind.slug(),
+                            ModuleCategory::PortableRuntime,
+                            format!("Same-OS SDK sync failed: {err}"),
+                        );
+                    }
                 }
             }
         }
@@ -803,24 +958,37 @@ async fn ensure_toolchain_smart(
                 ),
             );
             match peer.ensure_toolchain(kind, &ver).await {
-                Ok(prog) => emit_ui_log(
-                    log_tx,
-                    node_id,
-                    &peer.remote_peer().hostname,
-                    "toolchain",
-                    kind.slug(),
-                    ModuleCategory::PortableRuntime,
-                    prog.message,
-                ),
-                Err(err) => emit_ui_log(
-                    log_tx,
-                    node_id,
-                    &peer.remote_peer().hostname,
-                    "toolchain",
-                    kind.slug(),
-                    ModuleCategory::PortableRuntime,
-                    format!("Portable toolchain provision failed: {err}"),
-                ),
+                Ok(prog) => {
+                    snap_tx.send_modify(|s| {
+                        s.provision_status.insert((node_id.clone(), kind), prog.clone());
+                    });
+                    emit_ui_log(
+                        log_tx,
+                        node_id,
+                        &peer.remote_peer().hostname,
+                        "toolchain",
+                        kind.slug(),
+                        ModuleCategory::PortableRuntime,
+                        prog.message,
+                    );
+                }
+                Err(err) => {
+                    snap_tx.send_modify(|s| {
+                        if let Some(p) = s.provision_status.get_mut(&(node_id.clone(), kind)) {
+                            p.stage = ProvisionStage::Failed;
+                            p.message = err.to_string();
+                        }
+                    });
+                    emit_ui_log(
+                        log_tx,
+                        node_id,
+                        &peer.remote_peer().hostname,
+                        "toolchain",
+                        kind.slug(),
+                        ModuleCategory::PortableRuntime,
+                        format!("Portable toolchain provision failed: {err}"),
+                    );
+                }
             }
         }
     }
@@ -837,16 +1005,15 @@ async fn launch_single_module(
     snap_tx: &watch::Sender<ControllerSnapshot>,
     log_tx: &mpsc::Sender<LogEvent>,
 ) {
+    let limits = ResourceLimits {
+        max_memory_mb: (module.ram_limit_mb > 0).then_some(module.ram_limit_mb),
+        max_cpu_secs: None,
+    };
     let local_slot = NodeId::new("node-local");
     let res = if node_id == &local_slot {
         agent
             .processes()
-            .start_module(
-                module.clone(),
-                None,
-                rpc_endpoints,
-                ResourceLimits::default(),
-            )
+            .start_module(module.clone(), None, rpc_endpoints, limits)
             .await
     } else {
         let peer_opt = {
@@ -855,13 +1022,8 @@ async fn launch_single_module(
         };
         match peer_opt {
             Some(peer) => {
-                peer.start_module(
-                    module.clone(),
-                    workspace_id,
-                    rpc_endpoints,
-                    ResourceLimits::default(),
-                )
-                .await
+                peer.start_module(module.clone(), workspace_id, rpc_endpoints, limits)
+                    .await
             }
             None => {
                 emit_ui_log(
@@ -1152,6 +1314,10 @@ mod tests {
                     command: "sh -c 'echo LOCAL_OK; sleep 10'".to_owned(),
                     working_dir: ws_tmp.path().display().to_string(),
                     required_toolchain: None,
+                    sdk_version: String::new(),
+                    isolated_cache: true,
+                    cpu_limit_pct: 100,
+                    ram_limit_mb: 0,
                     requires_gpu: false,
                     ports: Vec::new(),
                     env: BTreeMap::new(),
@@ -1170,6 +1336,10 @@ mod tests {
                     command: "sh -c 'cat app.txt; sleep 10'".to_owned(),
                     working_dir: ".".to_owned(),
                     required_toolchain: None,
+                    sdk_version: String::new(),
+                    isolated_cache: true,
+                    cpu_limit_pct: 100,
+                    ram_limit_mb: 0,
                     requires_gpu: false,
                     ports: Vec::new(),
                     env: BTreeMap::new(),

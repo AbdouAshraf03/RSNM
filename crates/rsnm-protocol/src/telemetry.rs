@@ -115,6 +115,9 @@ pub struct InstalledToolchain {
     pub version: String,
     pub root_path: String,
     pub source: String,
+    /// Total on-disk size in bytes of the cached portable toolchain directory.
+    #[serde(default)]
+    pub disk_size_bytes: u64,
 }
 
 /// Live hardware & mesh telemetry emitted every 2 seconds by an `rsnm-node`.

@@ -100,6 +100,10 @@ pub enum RpcRequest {
         kind: ToolchainKind,
         version: String,
     },
+    /// Clears cached files for a portable toolchain (or all caches if `kind` is `None`).
+    ClearCache {
+        kind: Option<ToolchainKind>,
+    },
     /// Launches an isolated workload inside the Strict Portable Env Sandbox.
     StartModule {
         module: Box<ModuleInstance>,
@@ -139,6 +143,7 @@ pub enum RpcResponse {
     Telemetry(Box<HardwareTelemetry>),
     Toolchains(Vec<InstalledToolchain>),
     ToolchainReady(ProvisionProgress),
+    CacheCleared { freed_bytes: u64 },
     ModuleStarted { module_id: String, pid: u32 },
     ModuleStopped { module_id: String },
     AllStopped { count: usize },

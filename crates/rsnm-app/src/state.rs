@@ -95,6 +95,12 @@ impl PaletteTemplate {
             command: self.default_command.clone(),
             working_dir: ".".to_owned(),
             required_toolchain: self.required_toolchain,
+            sdk_version: self
+                .required_toolchain
+                .map_or_else(String::new, |t| t.default_version().to_owned()),
+            isolated_cache: true,
+            cpu_limit_pct: 100,
+            ram_limit_mb: 0,
             requires_gpu: self.requires_gpu,
             ports: vec![PortMapping {
                 local_port: self.default_port,
@@ -324,6 +330,39 @@ pub struct AddMachineModal {
     pub token: String,
     pub replace_slot_id: Option<NodeId>,
     pub status_msg: Option<String>,
+}
+
+/// Confirmation modal state for Clear Cache and Active-Session Exit warnings.
+#[derive(Debug, Clone, Default)]
+pub struct ConfirmDialogs {
+    /// Pending Clear Cache confirmation `(node_id, optional toolchain kind, label)`.
+    pub clear_cache: Option<(NodeId, Option<ToolchainKind>, String)>,
+    /// True when the user clicked window close (`X`) while remote workloads/tunnels are active.
+    pub exit_while_active: bool,
+    /// True once the user confirmed exit so the next close request proceeds cleanly.
+    pub allow_exit: bool,
+}
+
+/// Inspector inline form state for adding ports and environment variables with validation.
+#[derive(Debug, Clone)]
+pub struct InspectorFormState {
+    pub new_local_port: String,
+    pub new_remote_port: String,
+    pub port_error: Option<String>,
+    pub new_env_key: String,
+    pub new_env_val: String,
+}
+
+impl Default for InspectorFormState {
+    fn default() -> Self {
+        Self {
+            new_local_port: "9100".to_owned(),
+            new_remote_port: "9100".to_owned(),
+            port_error: None,
+            new_env_key: String::new(),
+            new_env_val: String::new(),
+        }
+    }
 }
 
 impl Default for AddMachineModal {

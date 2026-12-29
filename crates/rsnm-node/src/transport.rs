@@ -346,6 +346,13 @@ async fn handle_rpc_stream(
                 },
             }
         }
+        RpcRequest::ClearCache { kind } => match services.toolchains.clear_cache(kind) {
+            Ok(freed_bytes) => RpcResponse::CacheCleared { freed_bytes },
+            Err(err) => RpcResponse::Error {
+                code: "CLEAR_CACHE_ERROR".to_owned(),
+                message: err.to_string(),
+            },
+        },
         RpcRequest::StartModule {
             module,
             workspace_id,
@@ -601,6 +608,15 @@ impl PeerClient {
             RpcResponse::ToolchainReady(p) => Ok(p),
             RpcResponse::Error { code, message } => bail!("provision error [{code}]: {message}"),
             other => bail!("unexpected provision response: {other:?}"),
+        }
+    }
+
+    /// Clears cached portable toolchains on the remote peer and returns reclaimed bytes.
+    pub async fn clear_cache(&self, kind: Option<ToolchainKind>) -> Result<u64> {
+        match self.call_rpc(&RpcRequest::ClearCache { kind }).await? {
+            RpcResponse::CacheCleared { freed_bytes } => Ok(freed_bytes),
+            RpcResponse::Error { code, message } => bail!("clear cache error [{code}]: {message}"),
+            other => bail!("unexpected clear cache response: {other:?}"),
         }
     }
 

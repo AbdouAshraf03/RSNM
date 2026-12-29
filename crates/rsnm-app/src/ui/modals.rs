@@ -12,10 +12,12 @@ use crate::controller::ControllerCommand;
 use crate::state::PaletteTemplate;
 use crate::theme;
 
-/// Renders active modals (`Add Machine`, `Custom Command`) on top of the workbench.
+/// Renders active modals (`Add Machine`, `Custom Command`, Clear Cache, Active-Session Exit).
 pub fn show(app: &mut RsnmApp, ctx: &Context) {
     show_add_machine_modal(app, ctx);
     show_custom_command_modal(app, ctx);
+    show_clear_cache_confirm(app, ctx);
+    show_exit_confirm(app, ctx);
 }
 
 fn show_add_machine_modal(app: &mut RsnmApp, ctx: &Context) {
@@ -190,15 +192,25 @@ fn show_add_machine_modal(app: &mut RsnmApp, ctx: &Context) {
             ui.label(
                 RichText::new(msg)
                     .font(theme::ui_font(11.5))
-                    .color(theme::ON_STATUS_WARNING),
+                    .color(theme::ON_STATUS_ERROR),
             );
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if theme::primary_button(ui, "Connect & Pair").clicked() {
-                let addr = app.add_machine_modal.address.clone();
-                let tok = app.add_machine_modal.token.clone();
-                pair_and_add_if_needed(app, addr, tok, None, OsKind::Linux);
+                let addr = app.add_machine_modal.address.trim().to_owned();
+                let tok = app.add_machine_modal.token.trim().to_owned();
+                if addr.parse::<std::net::SocketAddr>().is_err() {
+                    app.add_machine_modal.status_msg = Some(format!(
+                        "Invalid IP:port '{addr}' — expected format like 192.168.1.42:47470"
+                    ));
+                } else if tok.is_empty() {
+                    app.add_machine_modal.status_msg =
+                        Some("Pairing token cannot be empty".to_owned());
+                } else {
+                    app.add_machine_modal.status_msg = None;
+                    pair_and_add_if_needed(app, addr, tok, None, OsKind::Linux);
+                }
             }
             if theme::secondary_button(ui, "Close").clicked() {
                 app.add_machine_modal.open = false;
@@ -348,4 +360,84 @@ fn show_custom_command_modal(app: &mut RsnmApp, ctx: &Context) {
     if !open {
         app.custom_cmd_modal.open = false;
     }
+}
+
+fn show_clear_cache_confirm(app: &mut RsnmApp, ctx: &Context) {
+    let Some((node_id, kind, label)) = app.confirm_dialogs.clear_cache.clone() else {
+        return;
+    };
+
+    let mut close = false;
+    egui::Window::new(
+        RichText::new("Confirm Clear Toolchain Cache")
+            .font(theme::headline_font(14.5))
+            .color(theme::ON_SURFACE),
+    )
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .fixed_size(Vec2::new(380.0, 130.0))
+    .show(ctx, |ui| {
+        ui.label(
+            RichText::new(format!(
+                "Delete cached portable files for {label} on node '{node_id}'? Next run will re-sync or re-download."
+            ))
+            .font(theme::ui_font(12.0))
+            .color(theme::ON_SURFACE_MUTED),
+        );
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::destructive_button(ui, "Confirm Delete").clicked() {
+                app.controller
+                    .send(ControllerCommand::ClearCache { node_id, kind });
+                close = true;
+            }
+            if theme::secondary_button(ui, "Cancel").clicked() {
+                close = true;
+            }
+        });
+    });
+
+    if close {
+        app.confirm_dialogs.clear_cache = None;
+    }
+}
+
+fn show_exit_confirm(app: &mut RsnmApp, ctx: &Context) {
+    if !app.confirm_dialogs.exit_while_active {
+        return;
+    }
+
+    egui::Window::new(
+        RichText::new("Active Mesh Session Running")
+            .font(theme::headline_font(14.5))
+            .color(theme::ON_SURFACE),
+    )
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .fixed_size(Vec2::new(400.0, 140.0))
+    .show(ctx, |ui| {
+        ui.label(
+            RichText::new(format!(
+                "There are {} active workload(s) and {} open tunnel(s). Stop all remote jobs and exit cleanly?",
+                app.snapshot.running_modules.len(),
+                app.snapshot.active_tunnels.len()
+            ))
+            .font(theme::ui_font(12.0))
+            .color(theme::ON_SURFACE_MUTED),
+        );
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::destructive_button(ui, "Stop All & Exit").clicked() {
+                app.controller.send(ControllerCommand::StopAll);
+                app.confirm_dialogs.exit_while_active = false;
+                app.confirm_dialogs.allow_exit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            if theme::secondary_button(ui, "Cancel").clicked() {
+                app.confirm_dialogs.exit_while_active = false;
+            }
+        });
+    });
 }

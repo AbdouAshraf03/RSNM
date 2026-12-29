@@ -103,30 +103,86 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
         .show(ui, |ui| {
             egui::Frame::NONE
                 .inner_margin(Margin::same(12))
-                .show(ui, |ui| match app.inspector_tab {
-                    InspectorTab::Module => {
-                        if let Some(mod_id) = selected_module_id {
-                            render_module_inspector(app, ui, &mod_id);
-                        } else {
-                            ui.label(
-                                RichText::new("Select a module on any Machine Card to inspect or edit its sandbox settings.")
-                                    .font(theme::ui_font(12.0))
-                                    .color(theme::ON_SURFACE_MUTED),
-                            );
-                        }
+                .show(ui, |ui| {
+                    if let Some(Selection::Edge(edge_id)) = app.selection.clone()
+                        && app.inspector_tab == InspectorTab::Module
+                    {
+                        render_tunnel_inspector(app, ui, &edge_id);
+                        return;
                     }
-                    InspectorTab::HostMachine => {
-                        if let Some(node_id) = selected_node_id {
-                            render_machine_inspector(app, ui, &node_id);
-                        } else {
-                            ui.label(
-                                RichText::new("Select a Machine Card on the canvas to view hardware specs and path mapping.")
-                                    .font(theme::ui_font(12.0))
-                                    .color(theme::ON_SURFACE_MUTED),
-                            );
+                    match app.inspector_tab {
+                        InspectorTab::Module => {
+                            if let Some(mod_id) = selected_module_id {
+                                render_module_inspector(app, ui, &mod_id);
+                            } else {
+                                ui.label(
+                                    RichText::new("Select a module on any Machine Card to inspect or edit its sandbox settings.")
+                                        .font(theme::ui_font(12.0))
+                                        .color(theme::ON_SURFACE_MUTED),
+                                );
+                            }
+                        }
+                        InspectorTab::HostMachine => {
+                            if let Some(node_id) = selected_node_id {
+                                render_machine_inspector(app, ui, &node_id);
+                            } else {
+                                ui.label(
+                                    RichText::new("Select a Machine Card on the canvas to view hardware specs and path mapping.")
+                                        .font(theme::ui_font(12.0))
+                                        .color(theme::ON_SURFACE_MUTED),
+                                );
+                            }
                         }
                     }
                 });
+        });
+}
+
+fn render_tunnel_inspector(app: &RsnmApp, ui: &mut Ui, edge_id: &str) {
+    let Some(edge) = app.graph.edges.iter().find(|e| e.id == edge_id) else {
+        return;
+    };
+    let live = app.snapshot.active_tunnels.iter().find(|t| t.id == edge_id);
+    let rtt_ms = app
+        .snapshot
+        .telemetry
+        .get(&edge.to_node_id)
+        .map_or(0.4, |t| t.rtt_ms.max(0.2));
+
+    field_label(ui, "Mesh Tunnel Configuration");
+    egui::Frame::NONE
+        .fill(theme::SURFACE_LOWEST)
+        .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            kv_row(ui, "Label", &edge.label, theme::ON_SURFACE);
+            kv_row(ui, "Protocol", edge.protocol.label(), theme::ON_STATUS_RUNNING);
+            kv_row(ui, "Direction", edge.direction.short_label(), theme::ON_SURFACE);
+            kv_row(
+                ui,
+                "Local Port",
+                &format!("127.0.0.1:{}", edge.local_port),
+                theme::ON_SURFACE,
+            );
+            kv_row(
+                ui,
+                "Remote Port",
+                &format!(":{}", edge.remote_port),
+                theme::ON_SURFACE,
+            );
+            kv_row(ui, "RTT Latency", &format!("{rtt_ms:.1} ms"), theme::STATUS_RUNNING);
+            let (tx, rx, conns) = live.map_or((0, 0, 0), |t| {
+                (t.bytes_tx, t.bytes_rx, t.active_connections)
+            });
+            kv_row(ui, "Active Conns", &conns.to_string(), theme::ON_SURFACE);
+            kv_row(
+                ui,
+                "Throughput",
+                &format!("TX {} B / RX {} B", tx, rx),
+                theme::ON_SURFACE_MUTED,
+            );
         });
 }
 
@@ -135,11 +191,17 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
         return;
     };
 
+    let assigned_node_max_ram_mb = app
+        .snapshot
+        .telemetry
+        .get(&app.graph.modules[idx].assigned_node_id)
+        .map_or(16_384, |t| t.ram_total_mb.max(1024));
     let mut changed = false;
     let mut remove_requested = false;
-    let mut provision_req: Option<(NodeId, ToolchainKind)> = None;
+    let mut provision_req: Option<(NodeId, ToolchainKind, String)> = None;
 
     {
+        let form = &mut app.inspector_form;
         let module = &mut app.graph.modules[idx];
 
         // Command / Binary
@@ -156,7 +218,7 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
 
         ui.add_space(10.0);
 
-        // Portable Toolchain Selector + Provision button
+        // Portable Toolchain Selector + SDK Version + Isolated Cache (TC-INS-02)
         field_label(ui, "Portable Toolchain (~/.rsnm/toolchains)");
         ui.horizontal(|ui| {
             let current_label = module
@@ -181,6 +243,9 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
                             )
                             .changed()
                         {
+                            if module.sdk_version.is_empty() {
+                                module.sdk_version = tc.default_version().to_owned();
+                            }
                             changed = true;
                         }
                     }
@@ -189,38 +254,94 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
             if let Some(tc) = module.required_toolchain
                 && theme::secondary_button(ui, "Provision").clicked()
             {
-                provision_req = Some((module.assigned_node_id.clone(), tc));
+                provision_req = Some((
+                    module.assigned_node_id.clone(),
+                    tc,
+                    module.sdk_version.clone(),
+                ));
             }
         });
 
-        ui.add_space(12.0);
-
-        // Port Forwarding Rows
-        ui.horizontal(|ui| {
-            field_label(ui, "Port Forwarding");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if module.required_toolchain.is_some() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("SDK Version")
+                        .font(theme::ui_font(11.0))
+                        .color(theme::ON_SURFACE_MUTED),
+                );
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new("+ Add Port")
-                                .font(theme::ui_font(11.5))
-                                .color(theme::SECONDARY),
-                        )
-                        .frame(false),
+                        egui::TextEdit::singleline(&mut module.sdk_version)
+                            .font(theme::mono_font(11.5))
+                            .desired_width(86.0),
                     )
-                    .clicked()
+                    .changed()
                 {
-                    module.ports.push(PortMapping {
-                        local_port: 8080,
-                        remote_port: 8080,
-                        protocol: TunnelProtocol::Tcp,
-                        direction: TunnelDirection::LocalForward,
-                    });
+                    changed = true;
+                }
+                if ui.checkbox(&mut module.isolated_cache, "Isolated Cache").changed() {
                     changed = true;
                 }
             });
-        });
+        }
 
+        ui.add_space(12.0);
+
+        // Port Forwarding Rows + Validated Add Row (TC-INS-03)
+        field_label(ui, "Port Forwarding");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add(
+                egui::TextEdit::singleline(&mut form.new_remote_port)
+                    .hint_text("remote")
+                    .font(theme::mono_font(11.0))
+                    .desired_width(54.0),
+            );
+            ui.label(RichText::new("→").font(theme::mono_font(11.0)).color(theme::ON_SURFACE_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut form.new_local_port)
+                    .hint_text("local")
+                    .font(theme::mono_font(11.0))
+                    .desired_width(54.0),
+            );
+            if theme::secondary_button(ui, "+ Add Port").clicked() {
+                match (
+                    form.new_remote_port.trim().parse::<u16>(),
+                    form.new_local_port.trim().parse::<u16>(),
+                ) {
+                    (Ok(remote_p), Ok(local_p)) if remote_p > 0 && local_p > 0 => {
+                        if module.ports.iter().any(|p| p.local_port == local_p) {
+                            form.port_error = Some(format!(
+                                "Duplicate local port :{local_p} already forwarded"
+                            ));
+                        } else {
+                            module.ports.push(PortMapping {
+                                local_port: local_p,
+                                remote_port: remote_p,
+                                protocol: TunnelProtocol::Tcp,
+                                direction: TunnelDirection::LocalForward,
+                            });
+                            form.port_error = None;
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        form.port_error =
+                            Some("Ports must be valid integers in 1–65535".to_owned());
+                    }
+                }
+            }
+        });
+        if let Some(err) = &form.port_error {
+            ui.label(
+                RichText::new(err)
+                    .font(theme::ui_font(11.0))
+                    .color(theme::ON_STATUS_ERROR),
+            );
+        }
+
+        ui.add_space(4.0);
         egui::Frame::NONE
             .fill(theme::SURFACE_LOWEST)
             .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
@@ -303,8 +424,33 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
 
         ui.add_space(12.0);
 
-        // Environment Variables Card
+        // Environment Variables Card + Add Env Form (TC-INS-03)
         field_label(ui, "Environment Variables");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add(
+                egui::TextEdit::singleline(&mut form.new_env_key)
+                    .hint_text("KEY")
+                    .font(theme::mono_font(11.0))
+                    .desired_width(92.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut form.new_env_val)
+                    .hint_text("VALUE")
+                    .font(theme::mono_font(11.0))
+                    .desired_width(92.0),
+            );
+            if theme::secondary_button(ui, "+").clicked() {
+                let k = form.new_env_key.trim().to_owned();
+                if !k.is_empty() {
+                    module.env.insert(k, form.new_env_val.trim().to_owned());
+                    form.new_env_key.clear();
+                    form.new_env_val.clear();
+                    changed = true;
+                }
+            }
+        });
+        ui.add_space(4.0);
         egui::Frame::NONE
             .fill(theme::SURFACE_LOWEST)
             .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
@@ -318,6 +464,7 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
                             .color(theme::ON_SURFACE_MUTED),
                     );
                 } else {
+                    let mut remove_key: Option<String> = None;
                     for (k, v) in &module.env {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -326,6 +473,19 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
                                     .color(theme::ON_SURFACE_MUTED),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×")
+                                                .font(theme::mono_font(11.0))
+                                                .color(theme::ON_SURFACE_MUTED),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    remove_key = Some(k.clone());
+                                }
                                 ui.label(
                                     RichText::new(v)
                                         .font(theme::mono_font(11.0))
@@ -334,10 +494,31 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
                             });
                         });
                     }
+                    if let Some(rk) = remove_key {
+                        module.env.remove(&rk);
+                        changed = true;
+                    }
                 }
             });
 
         ui.add_space(12.0);
+
+        // Resource Limit Sliders clamped to assigned node's actual CPU / RAM (TC-INS-04)
+        field_label(ui, "Sandbox Resource Limits");
+        module.cpu_limit_pct = module.cpu_limit_pct.clamp(10, 100);
+        module.ram_limit_mb = module.ram_limit_mb.min(assigned_node_max_ram_mb);
+        ui.add(
+            egui::Slider::new(&mut module.cpu_limit_pct, 10..=100)
+                .text("CPU %")
+                .suffix("%"),
+        );
+        ui.add(
+            egui::Slider::new(&mut module.ram_limit_mb, 0..=assigned_node_max_ram_mb)
+                .text("RAM (0=Auto)")
+                .suffix(" MB"),
+        );
+
+        ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
 
@@ -369,11 +550,11 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
         }
     }
 
-    if let Some((node_id, tc)) = provision_req {
+    if let Some((node_id, tc, version)) = provision_req {
         app.controller.send(ControllerCommand::ProvisionToolchain {
             node_id,
             kind: tc,
-            version: String::new(),
+            version,
         });
     }
 
@@ -463,14 +644,14 @@ fn render_machine_inspector(app: &mut RsnmApp, ui: &mut Ui, node_id: &NodeId) {
 
     ui.add_space(12.0);
 
-    // Action Buttons
+    // Action Buttons (TC-INS-05: Test Mesh Link + Clear Cache confirmation)
     ui.horizontal(|ui| {
-        if theme::secondary_button(ui, "Test Connection").clicked() {
+        if theme::secondary_button(ui, "Test Mesh Link").clicked() {
             app.controller.send(ControllerCommand::TestConnection {
                 node_id: node_id.clone(),
             });
         }
-        if !node.is_local && theme::secondary_button(ui, "Sync Files Now").clicked() {
+        if !node.is_local && theme::secondary_button(ui, "Sync Files").clicked() {
             app.controller.send(ControllerCommand::SyncWorkspace {
                 node_id: node_id.clone(),
                 project_id: app.graph.project_name.clone(),
@@ -478,6 +659,62 @@ fn render_machine_inspector(app: &mut RsnmApp, ui: &mut Ui, node_id: &NodeId) {
             });
         }
     });
+
+    ui.add_space(10.0);
+    field_label(ui, "Cached Portable Toolchains");
+    egui::Frame::NONE
+        .fill(theme::SURFACE_LOWEST)
+        .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let cached = tel
+                .as_ref()
+                .map(|t| t.installed_toolchains.as_slice())
+                .unwrap_or(&[]);
+            if cached.is_empty() {
+                ui.label(
+                    RichText::new("No cached portable toolchains yet")
+                        .font(theme::ui_font(11.0))
+                        .color(theme::ON_SURFACE_MUTED),
+                );
+            } else {
+                for tc in cached {
+                    let mb = tc.disk_size_bytes as f64 / (1024.0 * 1024.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({}) • {:.1} MB",
+                                tc.kind.display_name(),
+                                tc.version,
+                                mb
+                            ))
+                            .font(theme::mono_font(10.5))
+                            .color(theme::ON_SURFACE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clear Cache")
+                                            .font(theme::ui_font(10.5))
+                                            .color(theme::ON_STATUS_ERROR),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                app.confirm_dialogs.clear_cache = Some((
+                                    node_id.clone(),
+                                    Some(tc.kind),
+                                    tc.kind.display_name().to_owned(),
+                                ));
+                            }
+                        });
+                    });
+                }
+            }
+        });
 
     if !node.is_local
         && app

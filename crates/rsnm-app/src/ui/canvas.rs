@@ -288,6 +288,7 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                 let instance = tpl.instantiate(target_node_id);
                 let new_id = instance.id.clone();
                 app.graph.modules.push(instance);
+                app.graph.auto_wire_edges();
                 app.selection = Some(Selection::Module(new_id));
                 app.inspector_tab = InspectorTab::Module;
                 app.recompute_validation();
@@ -407,6 +408,59 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                 }
             });
         });
+
+    // 6b. Empty-Mesh CTA Banner when no remote peers are paired yet (TC-CNV-09)
+    let paired_remotes = app
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            !n.is_local
+                && matches!(
+                    app.snapshot.peer_states.get(&n.id).copied().unwrap_or(n.state),
+                    NodeConnectionState::Ready | NodeConnectionState::Syncing
+                )
+        })
+        .count();
+    if paired_remotes == 0 {
+        let cta_rect = Rect::from_min_size(
+            Pos2::new(viewport.min.x + 14.0, viewport.max.y - 42.0),
+            Vec2::new(430.0, 30.0),
+        );
+        let mut cta_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(cta_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        egui::Frame::NONE
+            .fill(theme::SURFACE_CONTAINER.gamma_multiply(0.95))
+            .stroke(Stroke::new(1.0_f32, theme::PRIMARY.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(&mut cta_ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("No remote nodes paired — discover via LAN or")
+                            .font(theme::ui_font(11.5))
+                            .color(theme::ON_SURFACE_MUTED),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("+ Add Node")
+                                    .font(theme::ui_font(11.5))
+                                    .color(theme::SECONDARY),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        app.add_machine_modal.open = true;
+                        app.add_machine_modal.status_msg = None;
+                    }
+                });
+            });
+    }
 
     // 7. Floating Ghost Card when Dragging a Module
     if let Some(payload) = &app.dragging
@@ -720,10 +774,12 @@ fn render_assigned_module_row(
 ) {
     let is_selected = matches!(&app.selection, Some(Selection::Module(id)) if id == &module.id);
     let is_running = app.snapshot.running_modules.contains(&module.id);
-    let has_no_gpu_warning = app
+    let no_gpu_issue = app
         .validation_issues
         .iter()
-        .any(|i| i.code == "NO_GPU" && i.module_id.as_deref() == Some(module.id.as_str()));
+        .find(|i| i.code == "NO_GPU" && i.module_id.as_deref() == Some(module.id.as_str()))
+        .map(|i| i.message.clone());
+    let has_no_gpu_warning = no_gpu_issue.is_some();
 
     let border_col = if is_selected {
         theme::PRIMARY
@@ -856,6 +912,25 @@ fn render_assigned_module_row(
             module_id: module.id.clone(),
             name: module.name.clone(),
         });
+    }
+
+    if let Some(warn_msg) = no_gpu_issue {
+        row_resp.on_hover_text(format!("Hardware Mismatch: {warn_msg}"));
+    } else if let Some(tc) = module.required_toolchain {
+        let ver = if module.sdk_version.is_empty() {
+            tc.default_version()
+        } else {
+            module.sdk_version.as_str()
+        };
+        let cache_mode = if module.isolated_cache {
+            "Isolated Cache"
+        } else {
+            "Shared Cache"
+        };
+        row_resp.on_hover_text(format!(
+            "Portable SDK: {} ({ver}) • {cache_mode} — drag to reassign",
+            tc.display_name()
+        ));
     }
 }
 
