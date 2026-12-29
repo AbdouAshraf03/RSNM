@@ -272,8 +272,8 @@ impl CanvasCamera {
             *self = Self::default();
             return;
         }
-        let card_w = 288.0;
-        let card_h = 250.0;
+        let card_w = 280.0;
+        let card_h = 266.0;
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -284,17 +284,19 @@ impl CanvasCamera {
             max_x = max_x.max(pos[0] + card_w);
             max_y = max_y.max(pos[1] + card_h);
         }
-        let content_w = (max_x - min_x).max(200.0);
-        let content_h = (max_y - min_y).max(200.0);
-        let pad = 64.0;
-        let sx = (viewport.width() - pad * 2.0) / content_w;
-        let sy = (viewport.height() - pad * 2.0) / content_h;
-        self.zoom = sx.min(sy).clamp(0.6, 1.15);
+        let content_w = (max_x - min_x).max(280.0);
+        let content_h = (max_y - min_y).max(260.0);
+        let pad_x = 32.0;
+        let pad_top = 44.0;
+        let pad_bot = 16.0;
+        let sx = ((viewport.width() - pad_x * 2.0) / content_w).max(0.5);
+        let sy = ((viewport.height() - pad_top - pad_bot) / content_h).max(0.5);
+        self.zoom = sx.min(sy).clamp(0.85, 1.0);
         let scaled_w = content_w * self.zoom;
         let scaled_h = content_h * self.zoom;
         self.pan = Vec2::new(
-            (viewport.width() - scaled_w) * 0.5 - min_x * self.zoom,
-            (viewport.height() - scaled_h) * 0.5 - min_y * self.zoom + 12.0,
+            ((viewport.width() - scaled_w) * 0.5 - min_x * self.zoom).max(16.0),
+            ((viewport.height() - scaled_h) * 0.5 - min_y * self.zoom + 14.0).max(40.0),
         );
     }
 }

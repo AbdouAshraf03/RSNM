@@ -96,6 +96,12 @@ impl ControllerHandle {
     }
 }
 
+impl Drop for ControllerHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// Starts the embedded local `NodeAgent` and background mesh controller inside the Tokio runtime.
 pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<ControllerHandle> {
     let cancel = CancellationToken::new();
@@ -123,7 +129,10 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
         enable_mdns: true,
     };
 
-    let agent = runtime.block_on(async { NodeAgent::start(config) })?;
+    let agent = {
+        let _guard = runtime.enter();
+        NodeAgent::start(config)?
+    };
     let agent = Arc::new(agent);
 
     let local_id = NodeId::new("node-local");
@@ -1038,4 +1047,197 @@ fn emit_ui_log(
         stream: LogStream::System,
         line,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rsnm_protocol::{
+        ModuleInstance, ModuleKind, ModuleStatus, NodeCard, PresetKind, TunnelEdge, TunnelProtocol,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn mesh_controller_full_session_lifecycle_pair_sync_run_tunnel_stop() {
+        let handle = tokio::runtime::Handle::current();
+        let Ok(mut ctrl) = spawn_mesh_controller(&handle) else {
+            panic!("spawn_mesh_controller failed");
+        };
+
+        // Start a real remote `rsnm-node` peer on loopback.
+        let Ok(remote_tmp) = tempfile::tempdir() else {
+            panic!("tempdir failed");
+        };
+        let Ok(remote_paths) = NodePaths::from_root(remote_tmp.path().to_path_buf()) else {
+            panic!("paths init failed");
+        };
+        let Ok(remote_agent) = NodeAgent::start(NodeConfig {
+            display_name: "remote-linux-test".to_owned(),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            pairing_token: "e2e-token".to_owned(),
+            paths: remote_paths,
+            enable_mdns: false,
+        }) else {
+            panic!("remote node failed to start");
+        };
+
+        // Start a mock TCP service on the remote side to verify tunnel activation.
+        let Ok(mock_srv) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+            panic!("mock tcp bind failed");
+        };
+        let Ok(mock_port) = mock_srv.local_addr().map(|a| a.port()) else {
+            panic!("local_addr failed");
+        };
+
+        let remote_slot = NodeId::new("node-remote-e2e");
+        ctrl.send(ControllerCommand::PairPeer {
+            address: remote_agent.local_addr().to_string(),
+            token: "e2e-token".to_owned(),
+            slot_node_id: Some(remote_slot.clone()),
+        });
+
+        // Wait until snapshot reflects paired peer as Ready.
+        let mut paired = false;
+        for _ in 0..30 {
+            let snap = ctrl.snapshot_rx.borrow().clone();
+            if snap.peer_states.get(&remote_slot) == Some(&NodeConnectionState::Ready) {
+                paired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(paired, "controller should pair with remote node");
+
+        // Prepare a small local workspace to sync during StartSession.
+        let Ok(ws_tmp) = tempfile::tempdir() else {
+            panic!("ws tempdir failed");
+        };
+        assert!(
+            std::fs::write(ws_tmp.path().join("app.txt"), b"synced-via-controller\n").is_ok()
+        );
+
+        let graph = MeshGraph {
+            project_name: "e2e-session".to_owned(),
+            project_root: ws_tmp.path().display().to_string(),
+            active_preset: PresetKind::Custom,
+            nodes: vec![
+                NodeCard {
+                    id: NodeId::new("node-local"),
+                    name: "Local".to_owned(),
+                    address: "127.0.0.1:0".to_owned(),
+                    os: OsKind::current(),
+                    is_local: true,
+                    position: [0.0, 0.0],
+                    state: NodeConnectionState::Ready,
+                },
+                NodeCard {
+                    id: remote_slot.clone(),
+                    name: "Remote".to_owned(),
+                    address: remote_agent.local_addr().to_string(),
+                    os: OsKind::current(),
+                    is_local: false,
+                    position: [400.0, 0.0],
+                    state: NodeConnectionState::Ready,
+                },
+            ],
+            modules: vec![
+                ModuleInstance {
+                    id: "mod-local-echo".to_owned(),
+                    name: "Local Worker".to_owned(),
+                    kind: ModuleKind::CustomCommand,
+                    category: ModuleCategory::AppDebug,
+                    assigned_node_id: NodeId::new("node-local"),
+                    command: "sh -c 'echo LOCAL_OK; sleep 10'".to_owned(),
+                    working_dir: ws_tmp.path().display().to_string(),
+                    required_toolchain: None,
+                    requires_gpu: false,
+                    ports: Vec::new(),
+                    env: BTreeMap::new(),
+                    gpu_acceleration: false,
+                    mirror_screen: false,
+                    sync_workspace: false,
+                    status: ModuleStatus::Idle,
+                    warning: None,
+                },
+                ModuleInstance {
+                    id: "mod-remote-echo".to_owned(),
+                    name: "Remote Worker".to_owned(),
+                    kind: ModuleKind::CustomCommand,
+                    category: ModuleCategory::PortableRuntime,
+                    assigned_node_id: remote_slot.clone(),
+                    command: "sh -c 'cat app.txt; sleep 10'".to_owned(),
+                    working_dir: ".".to_owned(),
+                    required_toolchain: None,
+                    requires_gpu: false,
+                    ports: Vec::new(),
+                    env: BTreeMap::new(),
+                    gpu_acceleration: false,
+                    mirror_screen: false,
+                    sync_workspace: true,
+                    status: ModuleStatus::Idle,
+                    warning: None,
+                },
+            ],
+            edges: vec![TunnelEdge {
+                id: "edge-e2e-tcp".to_owned(),
+                from_node_id: NodeId::new("node-local"),
+                to_node_id: remote_slot.clone(),
+                from_module_id: "mod-local-echo".to_owned(),
+                to_module_id: "mod-remote-echo".to_owned(),
+                label: "Mock TCP".to_owned(),
+                protocol: TunnelProtocol::Tcp,
+                direction: TunnelDirection::LocalForward,
+                local_port: 0,
+                remote_port: mock_port,
+                active: false,
+            }],
+        };
+
+        ctrl.send(ControllerCommand::StartSession { graph });
+
+        // Verify remote workspace was synced, remote module read synced file, and tunnel opened.
+        let mut saw_synced_cat = false;
+        let mut tunnel_active = false;
+        for _ in 0..40 {
+            while let Ok(ev) = ctrl.log_rx.try_recv() {
+                if ev.line.contains("synced-via-controller") {
+                    saw_synced_cat = true;
+                }
+            }
+            let snap = ctrl.snapshot_rx.borrow().clone();
+            if !snap.active_tunnels.is_empty() {
+                tunnel_active = true;
+            }
+            if saw_synced_cat && tunnel_active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_synced_cat,
+            "remote module must read file synced from controller workspace"
+        );
+        assert!(tunnel_active, "session must open planned TCP tunnel");
+
+        // StopAll cleanly shuts down local & remote workloads and closes tunnels.
+        ctrl.send(ControllerCommand::StopAll);
+        let mut stopped = false;
+        for _ in 0..30 {
+            let snap = ctrl.snapshot_rx.borrow().clone();
+            if !snap.session_active
+                && snap.running_modules.is_empty()
+                && snap.active_tunnels.is_empty()
+            {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(stopped, "StopAll must clear session, modules, and tunnels");
+
+        ctrl.shutdown();
+        remote_agent.shutdown().await;
+    }
 }

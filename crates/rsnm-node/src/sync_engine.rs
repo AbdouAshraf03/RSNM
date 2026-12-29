@@ -373,11 +373,19 @@ pub fn spawn_workspace_watcher(
 ) -> Result<mpsc::Receiver<()>> {
     let (raw_tx, mut raw_rx) = mpsc::channel::<()>(32);
     let (debounced_tx, debounced_rx) = mpsc::channel::<()>(8);
+    let root_owned = root.to_path_buf();
 
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(ev) = res {
+            // Only react to create/modify/remove events, never read/open access events.
+            if matches!(ev.kind, notify::EventKind::Access(_) | notify::EventKind::Other)
+                || ev.paths.is_empty()
+            {
+                return;
+            }
             let ignored = ev.paths.iter().all(|p| {
-                p.components().any(|c| {
+                let rel = p.strip_prefix(&root_owned).unwrap_or(p.as_path());
+                rel.components().any(|c| {
                     let s = c.as_os_str().to_string_lossy();
                     DEFAULT_IGNORED_DIRS.contains(&s.as_ref())
                 })

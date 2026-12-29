@@ -7,7 +7,7 @@ name = "Main Laptop — Local"
 address = "127.0.0.1:47470"
 os = "windows"
 is_local = true
-position = [40.0, 48.0]
+position = [24.0, 22.0]
 state = "ready"
 
 [[nodes]]
@@ -16,7 +16,7 @@ name = "Linux RTX Node"
 address = "192.168.1.42:47470"
 os = "linux"
 is_local = false
-position = [436.0, 48.0]
+position = [432.0, 22.0]
 state = "offline"
 
 [[nodes]]
@@ -25,7 +25,7 @@ name = "Mini PC — Linux"
 address = "192.168.1.88:47470"
 os = "linux"
 is_local = false
-position = [238.0, 344.0]
+position = [228.0, 314.0]
 state = "offline"
 
 [[modules]]

@@ -33,6 +33,9 @@ pub struct RsnmApp {
     pub log_filter: LogFilter,
     pub logs: VecDeque<LogEvent>,
     pub camera: CanvasCamera,
+    pub needs_initial_fit: bool,
+    pub user_panned_canvas: bool,
+    pub last_canvas_size: egui::Vec2,
     pub dragging: Option<DragPayload>,
     pub validation_issues: Vec<ValidationIssue>,
     pub add_machine_modal: AddMachineModal,
@@ -88,6 +91,9 @@ impl RsnmApp {
             log_filter: LogFilter::All,
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             camera: CanvasCamera::default(),
+            needs_initial_fit: true,
+            user_panned_canvas: false,
+            last_canvas_size: egui::Vec2::ZERO,
             dragging: None,
             validation_issues: Vec::new(),
             add_machine_modal: AddMachineModal::default(),
@@ -105,6 +111,8 @@ impl RsnmApp {
             self.selection = next.modules.first().map(|m| Selection::Module(m.id.clone()));
             self.graph = next;
             self.camera = CanvasCamera::default();
+            self.needs_initial_fit = true;
+            self.user_panned_canvas = false;
             self.recompute_validation();
         }
     }

@@ -25,6 +25,7 @@ pub struct DiscoveredPeer {
 pub struct MdnsDiscovery {
     daemon: Option<ServiceDaemon>,
     peers_rx: watch::Receiver<Vec<DiscoveredPeer>>,
+    cancel: CancellationToken,
 }
 
 impl std::fmt::Debug for MdnsDiscovery {
@@ -54,6 +55,7 @@ impl MdnsDiscovery {
             return Self {
                 daemon: None,
                 peers_rx: rx,
+                cancel,
             };
         };
 
@@ -81,9 +83,12 @@ impl MdnsDiscovery {
         }
 
         if let Ok(receiver) = daemon.browse(MDNS_SERVICE_TYPE) {
-            tokio::task::spawn_blocking(move || {
-                let mut map: HashMap<String, DiscoveredPeer> = HashMap::new();
-                while !cancel.is_cancelled() {
+            let cancel_thread = cancel.clone();
+            let _ = std::thread::Builder::new()
+                .name("rsnm-mdns".to_owned())
+                .spawn(move || {
+                    let mut map: HashMap<String, DiscoveredPeer> = HashMap::new();
+                    while !cancel_thread.is_cancelled() {
                     match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                         Ok(ServiceEvent::ServiceResolved(info)) => {
                             let props = info.get_properties();
@@ -151,6 +156,7 @@ impl MdnsDiscovery {
         Self {
             daemon: Some(daemon),
             peers_rx: rx,
+            cancel,
         }
     }
 
@@ -163,6 +169,7 @@ impl MdnsDiscovery {
 
 impl Drop for MdnsDiscovery {
     fn drop(&mut self) {
+        self.cancel.cancel();
         if let Some(daemon) = self.daemon.take() {
             let _ = daemon.shutdown();
         }

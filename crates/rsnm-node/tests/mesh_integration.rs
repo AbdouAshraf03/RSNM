@@ -1,11 +1,18 @@
-//! End-to-end loopback QUIC integration tests for R.S.N.M mesh auth, sync, and bidirectional tunnels.
+//! End-to-end loopback QUIC integration tests for R.S.N.M mesh auth, sync, tunnels,
+//! process-tree isolation, 3-node P2P AI RPC, and debounced file watching.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::time::Duration;
 
-use rsnm_node::{NodeAgent, NodeConfig, NodePaths};
-use rsnm_protocol::{SyncTarget, ToolchainKind, TunnelProtocol};
+use rsnm_node::{NodeAgent, NodeConfig, NodePaths, spawn_workspace_watcher};
+use rsnm_protocol::{
+    LogEvent, LogStream, ModuleCategory, ModuleInstance, ModuleKind, ModuleStatus, NodeId,
+    ResourceLimits, SyncTarget, ToolchainKind, TunnelProtocol,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
 
 async fn spawn_test_node(name: &str, token: &str) -> (NodeAgent, tempfile::TempDir) {
     let Ok(tmp) = tempfile::tempdir() else {
@@ -37,7 +44,10 @@ async fn quic_mtls_pairing_auth_and_telemetry_roundtrip() {
     assert!(bad.is_err(), "wrong pairing token must fail auth");
 
     // Valid token succeeds and returns live hardware telemetry.
-    let Ok(peer) = node_a.connect_peer(node_b.local_addr(), "mesh-secret-42").await else {
+    let Ok(peer) = node_a
+        .connect_peer(node_b.local_addr(), "mesh-secret-42")
+        .await
+    else {
         panic!("valid pairing token must authenticate");
     };
     assert_eq!(peer.remote_peer().hostname, "worker-pc");
@@ -98,7 +108,9 @@ async fn incremental_workspace_and_same_os_sdk_sync_over_quic() {
 
     let remote_ws = tmp_b.path().join("workspaces/flutter-ai");
     assert_eq!(
-        std::fs::read_to_string(remote_ws.join("README.md")).ok().as_deref(),
+        std::fs::read_to_string(remote_ws.join("README.md"))
+            .ok()
+            .as_deref(),
         Some("v2-updated")
     );
     assert!(!remote_ws.join("stale.txt").exists());
@@ -215,4 +227,174 @@ async fn bidirectional_local_and_reverse_tcp_tunnels_over_quic() {
     peer.close();
     node_a.shutdown().await;
     node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_module_streams_logs_over_quic_and_terminates_grandchild_tree() {
+    let (controller, _tmp_a) = spawn_test_node("controller", "proc-token").await;
+    let (worker, tmp_b) = spawn_test_node("linux-worker", "proc-token").await;
+
+    let Ok(peer) = controller
+        .connect_peer(worker.local_addr(), "proc-token")
+        .await
+    else {
+        panic!("connect failed");
+    };
+
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<LogEvent>(128);
+    let log_cancel = CancellationToken::new();
+    peer.spawn_log_subscriber(log_tx, log_cancel.clone());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let pid_file = tmp_b.path().join("grandchild.pid");
+    let cmd = format!(
+        "sh -c 'sleep 60 & echo $! > \"{}\"; echo STDOUT_OK:$RSNM_SANDBOX; echo STDERR_OK >&2; wait'",
+        pid_file.display()
+    );
+
+    let module = ModuleInstance {
+        id: "mod-remote-tree".to_owned(),
+        name: "Remote Tree Test".to_owned(),
+        kind: ModuleKind::CustomCommand,
+        category: ModuleCategory::PortableRuntime,
+        assigned_node_id: NodeId::new("worker"),
+        command: cmd,
+        working_dir: tmp_b.path().display().to_string(),
+        required_toolchain: None,
+        requires_gpu: false,
+        ports: Vec::new(),
+        env: BTreeMap::new(),
+        gpu_acceleration: false,
+        mirror_screen: false,
+        sync_workspace: false,
+        status: ModuleStatus::Idle,
+        warning: None,
+    };
+
+    let Ok(_pid) = peer
+        .start_module(module, None, Vec::new(), ResourceLimits::default())
+        .await
+    else {
+        panic!("start_module RPC failed");
+    };
+
+    let mut saw_stdout = false;
+    let mut saw_stderr = false;
+    for _ in 0..20 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), log_rx.recv()).await {
+            if ev.stream == LogStream::Stdout && ev.line.contains("STDOUT_OK:1") {
+                saw_stdout = true;
+            }
+            if ev.stream == LogStream::Stderr && ev.line.contains("STDERR_OK") {
+                saw_stderr = true;
+            }
+            if saw_stdout && saw_stderr {
+                break;
+            }
+        }
+    }
+    assert!(saw_stdout, "expected real-time stdout over QUIC LogStream");
+    assert!(saw_stderr, "expected real-time stderr over QUIC LogStream");
+
+    let grandchild_pid: i32 = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    assert!(grandchild_pid > 0, "grandchild sleep pid should be recorded");
+
+    assert!(peer.stop_module("mod-remote-tree").await.is_ok());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    #[cfg(target_os = "linux")]
+    {
+        let proc_path = std::path::PathBuf::from(format!("/proc/{grandchild_pid}"));
+        assert!(
+            !proc_path.exists(),
+            "grandchild process {grandchild_pid} leaked after StopModule!"
+        );
+    }
+
+    log_cancel.cancel();
+    peer.close();
+    controller.shutdown().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn three_node_p2p_quic_tunnel_wires_distributed_ai_rpc_workers() {
+    let (controller, _t0) = spawn_test_node("controller", "ai-mesh").await;
+    let (gpu_master, _t1) = spawn_test_node("gpu-master", "ai-mesh").await;
+    let (gpu_worker, _t2) = spawn_test_node("gpu-worker", "ai-mesh").await;
+
+    let Ok(rpc_srv) = TcpListener::bind("127.0.0.1:0").await else {
+        panic!("bind mock rpc_srv failed");
+    };
+    let Ok(rpc_srv_addr) = rpc_srv.local_addr() else {
+        panic!("local_addr failed");
+    };
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = rpc_srv.accept().await {
+            let mut buf = [0u8; 32];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let Ok(master_peer) = controller
+        .connect_peer(gpu_master.local_addr(), "ai-mesh")
+        .await
+    else {
+        panic!("connect master failed");
+    };
+
+    let Ok(master_rpc_port) = master_peer
+        .open_peer_tunnel(
+            "p2p-llama-rpc-1",
+            0,
+            &gpu_worker.local_addr().to_string(),
+            "ai-mesh",
+            rpc_srv_addr.port(),
+        )
+        .await
+    else {
+        panic!("open_peer_tunnel failed");
+    };
+
+    let Ok(mut client) = TcpStream::connect(("127.0.0.1", master_rpc_port)).await else {
+        panic!("connect to master P2P RPC port failed");
+    };
+    assert!(client.write_all(b"tensor-layer-chunk").await.is_ok());
+    let mut reply = [0u8; 18];
+    assert!(client.read_exact(&mut reply).await.is_ok());
+    assert_eq!(&reply, b"tensor-layer-chunk");
+
+    master_peer.close();
+    controller.shutdown().await;
+    gpu_master.shutdown().await;
+    gpu_worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn workspace_watcher_fires_on_source_edit_and_ignores_build_artifacts() {
+    let Ok(ws) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    assert!(std::fs::create_dir_all(ws.path().join("target")).is_ok());
+    assert!(std::fs::create_dir_all(ws.path().join("src")).is_ok());
+
+    let cancel = CancellationToken::new();
+    let Ok(mut rx) = spawn_workspace_watcher(ws.path(), cancel.clone()) else {
+        panic!("spawn_workspace_watcher failed");
+    };
+
+    assert!(std::fs::write(ws.path().join("target/artifact.o"), b"ignored").is_ok());
+    let ignored_res = tokio::time::timeout(Duration::from_millis(350), rx.recv()).await;
+    assert!(ignored_res.is_err(), "writes in target/ must be ignored");
+
+    assert!(std::fs::write(ws.path().join("src/main.rs"), b"fn main() {}").is_ok());
+    let src_res = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+    assert!(src_res.is_ok(), "source edit must trigger debounced watcher");
+
+    cancel.cancel();
 }

@@ -13,111 +13,115 @@ use crate::theme;
 
 /// Renders the bottom telemetry & logs drawer.
 pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
-    // === Drawer Tab Bar (36px) ===
+    // === Drawer Tab Bar (pinned 36px strip at top of drawer) ===
+    let bar_w = ui.available_width();
     egui::Frame::NONE
         .fill(theme::SURFACE_LOW)
         .inner_margin(Margin::symmetric(12, 0))
         .show(ui, |ui| {
-            ui.set_min_height(34.0);
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new((bar_w - 24.0).max(100.0), 35.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
 
-                let tunnel_count = app
-                    .snapshot
-                    .active_tunnels
-                    .len()
-                    .max(app.graph.edges.len());
-                let tc_count: usize = app
-                    .snapshot
-                    .telemetry
-                    .values()
-                    .map(|t| t.installed_toolchains.len())
-                    .sum::<usize>()
-                    + app.snapshot.running_modules.len();
+                    let tunnel_count = app
+                        .snapshot
+                        .active_tunnels
+                        .len()
+                        .max(app.graph.edges.len());
+                    let tc_count: usize = app
+                        .snapshot
+                        .telemetry
+                        .values()
+                        .map(|t| t.installed_toolchains.len())
+                        .sum::<usize>()
+                        + app.snapshot.running_modules.len();
 
-                drawer_tab_button(
-                    ui,
-                    &mut app.drawer_tab,
-                    DrawerTab::UnifiedLogs,
-                    "Unified Logs",
-                    app.logs.len(),
-                );
-                drawer_tab_button(
-                    ui,
-                    &mut app.drawer_tab,
-                    DrawerTab::ActiveTunnels,
-                    "Active Tunnels & Endpoints",
-                    tunnel_count,
-                );
-                drawer_tab_button(
-                    ui,
-                    &mut app.drawer_tab,
-                    DrawerTab::ToolchainsWorkloads,
-                    "Toolchains & Workloads",
-                    tc_count,
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                    if theme::square_icon_button(
+                    drawer_tab_button(
                         ui,
-                        22.0,
-                        if app.drawer_collapsed {
-                            "Expand drawer"
-                        } else {
-                            "Collapse drawer"
-                        },
-                        |p, r, c| {
-                            icons::paint_action_icon(
-                                p,
-                                r,
-                                if app.drawer_collapsed {
-                                    ActionIcon::ChevronRight
-                                } else {
-                                    ActionIcon::ChevronDown
-                                },
-                                c,
-                            );
-                        },
-                    )
-                    .clicked()
-                    {
-                        app.drawer_collapsed = !app.drawer_collapsed;
-                    }
+                        &mut app.drawer_tab,
+                        DrawerTab::UnifiedLogs,
+                        "Unified Logs",
+                        app.logs.len(),
+                    );
+                    drawer_tab_button(
+                        ui,
+                        &mut app.drawer_tab,
+                        DrawerTab::ActiveTunnels,
+                        "Active Tunnels & Endpoints",
+                        tunnel_count,
+                    );
+                    drawer_tab_button(
+                        ui,
+                        &mut app.drawer_tab,
+                        DrawerTab::ToolchainsWorkloads,
+                        "Toolchains & Workloads",
+                        tc_count,
+                    );
 
-                    if app.drawer_tab == DrawerTab::UnifiedLogs && !app.drawer_collapsed {
-                        for filter in [
-                            LogFilter::Runtime,
-                            LogFilter::AiGpu,
-                            LogFilter::Adb,
-                            LogFilter::All,
-                        ] {
-                            let active = app.log_filter == filter;
-                            let btn = egui::Button::new(
-                                RichText::new(filter.label())
-                                    .font(theme::ui_font(11.0))
-                                    .color(if active {
-                                        theme::ON_SURFACE
-                                    } else {
-                                        theme::ON_SURFACE_MUTED
-                                    }),
-                            )
-                            .fill(if active {
-                                theme::SURFACE_HIGH
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        if theme::square_icon_button(
+                            ui,
+                            22.0,
+                            if app.drawer_collapsed {
+                                "Expand drawer"
                             } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(0.0, 20.0));
-                            if ui.add(btn).clicked() {
-                                app.log_filter = filter;
+                                "Collapse drawer"
+                            },
+                            |p, r, c| {
+                                icons::paint_action_icon(
+                                    p,
+                                    r,
+                                    if app.drawer_collapsed {
+                                        ActionIcon::ChevronRight
+                                    } else {
+                                        ActionIcon::ChevronDown
+                                    },
+                                    c,
+                                );
+                            },
+                        )
+                        .clicked()
+                        {
+                            app.drawer_collapsed = !app.drawer_collapsed;
+                        }
+
+                        if app.drawer_tab == DrawerTab::UnifiedLogs && !app.drawer_collapsed {
+                            for filter in [
+                                LogFilter::Runtime,
+                                LogFilter::AiGpu,
+                                LogFilter::Adb,
+                                LogFilter::All,
+                            ] {
+                                let active = app.log_filter == filter;
+                                let btn = egui::Button::new(
+                                    RichText::new(filter.label())
+                                        .font(theme::ui_font(11.0))
+                                        .color(if active {
+                                            theme::ON_SURFACE
+                                        } else {
+                                            theme::ON_SURFACE_MUTED
+                                        }),
+                                )
+                                .fill(if active {
+                                    theme::SURFACE_HIGH
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(0.0, 20.0));
+                                if ui.add(btn).clicked() {
+                                    app.log_filter = filter;
+                                }
                             }
                         }
-                    }
-                });
-            });
+                    });
+                },
+            );
         });
 
     if app.drawer_collapsed {

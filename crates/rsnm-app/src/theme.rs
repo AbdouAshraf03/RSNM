@@ -156,7 +156,7 @@ pub fn apply_stitch_theme(ctx: &Context) {
     });
 }
 
-/// Paints a crisp status pill badge (rounded-full or 4px micro-badge) with optional leading dot.
+/// Paints a crisp hug-content status pill badge (rounded-full or 4px micro-badge) with optional leading dot.
 pub fn pill_badge(
     ui: &mut Ui,
     text: &str,
@@ -166,31 +166,37 @@ pub fn pill_badge(
     dot: Option<Color32>,
     pill_full: bool,
 ) {
+    let font = ui_font(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let dot_space = if dot.is_some() { 11.0 } else { 0.0 };
+    let pad_x = 8.0;
+    let width = galley.size().x + dot_space + pad_x * 2.0;
+    let height = (galley.size().y + 6.0).max(19.0);
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
     let rounding = if pill_full {
-        CornerRadius::same(12)
+        CornerRadius::same(10)
     } else {
         CornerRadius::same(4)
     };
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(rounding)
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if let Some(dot_color) = dot {
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.0, dot_color);
-                }
-                ui.label(
-                    egui::RichText::new(text)
-                        .font(ui_font(11.0))
-                        .color(fg),
-                );
-            });
-        });
+    let painter = ui.painter();
+    painter.rect_filled(rect, rounding, bg);
+    painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+    let mut text_x = rect.min.x + pad_x;
+    if let Some(dot_color) = dot {
+        painter.circle_filled(egui::Pos2::new(text_x + 3.0, rect.center().y), 3.0, dot_color);
+        text_x += dot_space;
+    }
+    painter.galley(
+        egui::Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
 }
 
 /// Paints a slim Stitch resource progress bar (`height = 6px`, rounded-full track + fill).

@@ -59,8 +59,8 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
 
     ui.separator();
 
-    // Bottom pinned "+ Custom Command" button reserved first via TopBottomPanel-style layout.
-    let available_h = (ui.available_height() - 52.0).max(80.0);
+    // Bottom pinned "+ Custom Command" button reserved cleanly above the footer separator.
+    let available_h = (ui.available_height() - 62.0).max(80.0);
     egui::ScrollArea::vertical()
         .max_height(available_h)
         .auto_shrink([false, false])

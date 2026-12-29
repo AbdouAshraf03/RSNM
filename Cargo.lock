@@ -3073,6 +3073,7 @@ dependencies = [
  "egui",
  "rsnm-node",
  "rsnm-protocol",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

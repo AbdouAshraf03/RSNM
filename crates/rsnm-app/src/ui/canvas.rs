@@ -15,7 +15,7 @@ use crate::icons::{self, ActionIcon};
 use crate::state::{DragPayload, InspectorTab, Selection, eval_cubic_bezier};
 use crate::theme;
 
-const CARD_LOGICAL_WIDTH: f32 = 288.0;
+const CARD_LOGICAL_WIDTH: f32 = 280.0;
 
 /// Renders the center dot-grid topology canvas.
 pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
@@ -28,6 +28,19 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             || bg_response.dragged_by(egui::PointerButton::Primary))
     {
         app.camera.pan += bg_response.drag_delta();
+        app.user_panned_canvas = true;
+    }
+
+    // Re-fit automatically on startup and whenever the window resizes before manual panning.
+    let size_changed = (viewport.size() - app.last_canvas_size).length_sq() > 16.0;
+    if (app.needs_initial_fit || (!app.user_panned_canvas && size_changed))
+        && viewport.width() > 360.0
+        && viewport.height() > 240.0
+    {
+        let positions: Vec<[f32; 2]> = app.graph.nodes.iter().map(|n| n.position).collect();
+        app.camera.fit_nodes(viewport, &positions);
+        app.needs_initial_fit = false;
+        app.last_canvas_size = viewport.size();
     }
 
     // Scroll-wheel zoom centered on cursor.
@@ -52,6 +65,8 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
     paint_dot_grid(&painter, viewport, app.camera.pan, app.camera.zoom);
 
     // 2. Compute screen rects of every Machine Card first so edges anchor accurately.
+    // Keep card box readable even when zoomed out (fonts don't scale below 1.0 in egui).
+    let card_scale = app.camera.zoom.max(0.95);
     let mut card_rects: HashMap<NodeId, Rect> = HashMap::with_capacity(app.graph.nodes.len());
     for node in &app.graph.nodes {
         let mod_count = app
@@ -60,15 +75,15 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             .iter()
             .filter(|m| m.assigned_node_id == node.id)
             .count();
-        let logical_h = 152.0 + (mod_count.max(1) as f32) * 38.0 + 14.0;
+        let logical_h = 176.0 + (mod_count.max(1) as f32) * 38.0 + 14.0;
         let top_left = app
             .camera
             .to_screen(viewport, Pos2::new(node.position[0], node.position[1]));
-        let size = Vec2::new(CARD_LOGICAL_WIDTH * app.camera.zoom, logical_h * app.camera.zoom);
+        let size = Vec2::new(CARD_LOGICAL_WIDTH * card_scale, logical_h * card_scale);
         card_rects.insert(node.id.clone(), Rect::from_min_size(top_left, size));
     }
 
-    // 3. Paint Animated Dashed Cubic-Bezier Tunnel Edges + Clickable Midpoint Pills
+    // 3. Paint Animated Dashed Cubic-Bezier Tunnel Edges (collect pill specs to paint ABOVE cards)
     let time = ui.ctx().input(|i| i.time) as f32;
     let edges_snapshot = app.graph.edges.clone();
     let mut pair_counts: HashMap<(NodeId, NodeId), usize> = HashMap::new();
@@ -78,7 +93,7 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
         *pair_counts.entry(key).or_default() += 1;
     }
 
-    let mut clicked_edge: Option<String> = None;
+    let mut pill_draws: Vec<(String, String, Pos2, Color32, bool)> = Vec::new();
     for edge in &edges_snapshot {
         let (Some(&from_rect), Some(&to_rect)) = (
             card_rects.get(&edge.from_node_id),
@@ -98,7 +113,7 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             *entry += 1;
             current
         };
-        let lane_offset = (idx_in_pair as f32 - (total_for_pair as f32 - 1.0) * 0.5) * 44.0 * app.camera.zoom;
+        let lane_offset = (idx_in_pair as f32 - (total_for_pair as f32 - 1.0) * 0.5) * 48.0 * app.camera.zoom;
 
         let (p0, p1, p2, p3) = compute_edge_bezier(from_rect, to_rect, lane_offset);
         let color = protocol_color(edge.protocol);
@@ -118,48 +133,8 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             if is_active { time * 26.0 } else { 0.0 },
         );
 
-        // Compute dynamic midpoint on curve so pill never overlaps machine cards.
         let mid = eval_cubic_bezier(p0, p1, p2, p3, 0.5);
-        let pill_w = (edge.label.len() as f32 * 6.8 + 26.0).max(86.0);
-        let pill_rect = Rect::from_center_size(mid, Vec2::new(pill_w, 22.0));
-        let pill_resp = ui.interact(
-            pill_rect,
-            ui.id().with(("edge-pill", &edge.id)),
-            Sense::click(),
-        );
-
-        painter.rect_filled(pill_rect, CornerRadius::same(11), theme::SURFACE_CONTAINER);
-        theme::stroke_rect(
-            &painter,
-            pill_rect,
-            11,
-            if is_selected || pill_resp.hovered() {
-                color
-            } else {
-                color.gamma_multiply(0.55)
-            },
-        );
-        painter.circle_filled(
-            Pos2::new(pill_rect.min.x + 10.0, pill_rect.center().y),
-            3.0,
-            color,
-        );
-        painter.text(
-            Pos2::new(pill_rect.min.x + 18.0, pill_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            &edge.label,
-            theme::mono_font(11.0),
-            theme::ON_SURFACE,
-        );
-
-        if pill_resp.clicked() {
-            clicked_edge = Some(edge.id.clone());
-        }
-    }
-
-    if let Some(edge_id) = clicked_edge {
-        app.selection = Some(Selection::Edge(edge_id));
-        app.inspector_tab = InspectorTab::Module;
+        pill_draws.push((edge.id.clone(), edge.label.clone(), mid, color, is_selected));
     }
 
     // 4. Render Draggable Machine Cards + Assigned Module Drop Zones
@@ -245,6 +220,48 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             node.position[0] += delta.x;
             node.position[1] += delta.y;
         }
+    }
+
+    // 4b. Paint Clickable Tunnel Midpoint Pills ABOVE cards so labels are always crisp & unobstructed
+    let mut clicked_edge: Option<String> = None;
+    for (edge_id, label, mid, color, is_selected) in pill_draws {
+        let pill_w = (label.len() as f32 * 6.8 + 26.0).max(86.0);
+        let pill_rect = Rect::from_center_size(mid, Vec2::new(pill_w, 22.0));
+        let pill_resp = ui.interact(
+            pill_rect,
+            ui.id().with(("edge-pill", &edge_id)),
+            Sense::click(),
+        );
+        painter.rect_filled(pill_rect, CornerRadius::same(11), theme::SURFACE_CONTAINER);
+        theme::stroke_rect(
+            &painter,
+            pill_rect,
+            11,
+            if is_selected || pill_resp.hovered() {
+                color
+            } else {
+                color.gamma_multiply(0.55)
+            },
+        );
+        painter.circle_filled(
+            Pos2::new(pill_rect.min.x + 10.0, pill_rect.center().y),
+            3.0,
+            color,
+        );
+        painter.text(
+            Pos2::new(pill_rect.min.x + 18.0, pill_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &label,
+            theme::mono_font(11.0),
+            theme::ON_SURFACE,
+        );
+        if pill_resp.clicked() {
+            clicked_edge = Some(edge_id);
+        }
+    }
+    if let Some(edge_id) = clicked_edge {
+        app.selection = Some(Selection::Edge(edge_id));
+        app.inspector_tab = InspectorTab::Module;
     }
 
     // Apply module Play/Stop clicks
