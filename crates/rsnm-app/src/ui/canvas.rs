@@ -64,9 +64,10 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
     painter.rect_filled(viewport, 0.0, theme::SURFACE_LOWEST);
     paint_dot_grid(&painter, viewport, app.camera.pan, app.camera.zoom);
 
-    // 2. Compute screen rects of every Machine Card first so edges anchor accurately.
-    // Keep card box readable even when zoomed out (fonts don't scale below 1.0 in egui).
-    let card_scale = app.camera.zoom.max(0.95);
+    // 2. Compute screen rects of every Machine Card with true uniform zoom scaling.
+    // Every element inside a card uses fixed logical coordinates multiplied by `z`, so zooming
+    // in or out scales the card purely bigger/smaller with zero reflow or layout shifting.
+    let z = app.camera.zoom;
     let mut card_rects: HashMap<NodeId, Rect> = HashMap::with_capacity(app.graph.nodes.len());
     for node in &app.graph.nodes {
         let mod_count = app
@@ -75,11 +76,11 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             .iter()
             .filter(|m| m.assigned_node_id == node.id)
             .count();
-        let logical_h = 176.0 + (mod_count.max(1) as f32) * 38.0 + 14.0;
+        let logical_h = 132.0 + (mod_count.max(1) as f32) * 38.0 + 8.0;
         let top_left = app
             .camera
             .to_screen(viewport, Pos2::new(node.position[0], node.position[1]));
-        let size = Vec2::new(CARD_LOGICAL_WIDTH * card_scale, logical_h * card_scale);
+        let size = Vec2::new(CARD_LOGICAL_WIDTH * z, logical_h * z);
         card_rects.insert(node.id.clone(), Rect::from_min_size(top_left, size));
     }
 
@@ -164,25 +165,33 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             theme::OUTLINE_VARIANT
         };
 
-        // Subtle ambient drop shadow + card body
-        let shadow_rect = card_rect.translate(Vec2::new(0.0, 4.0));
+        // Subtle ambient drop shadow + card body (all radii/strokes scale uniformly with `z`)
+        let card_round = (10.0 * z).round().clamp(3.0, 20.0) as u8;
+        let shadow_rect = card_rect.translate(Vec2::new(0.0, 4.0 * z));
         painter.rect_filled(
             shadow_rect,
-            CornerRadius::same(10),
+            CornerRadius::same(card_round),
             Color32::from_black_alpha(90),
         );
-        painter.rect_filled(card_rect, CornerRadius::same(10), theme::SURFACE_CONTAINER);
+        painter.rect_filled(
+            card_rect,
+            CornerRadius::same(card_round),
+            theme::SURFACE_CONTAINER,
+        );
         painter.rect_stroke(
             card_rect,
-            CornerRadius::same(10),
-            Stroke::new(if is_drop_hovered { 1.8_f32 } else { 1.0_f32 }, card_border),
+            CornerRadius::same(card_round),
+            Stroke::new(
+                (if is_drop_hovered { 1.8_f32 } else { 1.0_f32 }) * z.max(0.75),
+                card_border,
+            ),
             StrokeKind::Inside,
         );
 
         // Header drag region for moving the card smoothly on canvas.
         let header_rect = Rect::from_min_size(
             card_rect.min,
-            Vec2::new(card_rect.width(), 52.0 * app.camera.zoom),
+            Vec2::new(card_rect.width(), 54.0 * z),
         );
         let header_resp = ui.interact(
             header_rect,
@@ -194,20 +203,17 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             app.inspector_tab = InspectorTab::HostMachine;
         }
         if app.dragging.is_none() && header_resp.dragged_by(egui::PointerButton::Primary) {
-            card_drag_deltas.push((idx, header_resp.drag_delta() / app.camera.zoom));
+            card_drag_deltas.push((idx, header_resp.drag_delta() / z));
         }
 
-        // Render interior card contents inside a scoped child UI positioned at `card_rect`.
-        let child_rect = card_rect.shrink(10.0 * app.camera.zoom.min(1.0));
-        let mut child_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(child_rect)
-                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        );
-        child_ui.set_clip_rect(card_rect.intersect(viewport));
-        render_machine_card_contents(
+        // Paint static zoom-invariant card contents directly inside `card_rect` clipped to viewport.
+        let card_painter = ui.painter_at(card_rect.intersect(viewport));
+        render_static_machine_card(
             app,
-            &mut child_ui,
+            ui,
+            &card_painter,
+            card_rect,
+            z,
             &node,
             is_drop_hovered,
             &mut toggle_module_cmd,
@@ -222,21 +228,27 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
         }
     }
 
-    // 4b. Paint Clickable Tunnel Midpoint Pills ABOVE cards so labels are always crisp & unobstructed
+    // 4b. Paint Clickable Tunnel Midpoint Pills ABOVE cards (uniformly scaled with `z`)
     let mut clicked_edge: Option<String> = None;
+    let pill_h = 22.0 * z;
+    let pill_round = (11.0 * z).round().clamp(4.0, 22.0) as u8;
     for (edge_id, label, mid, color, is_selected) in pill_draws {
-        let pill_w = (label.len() as f32 * 6.8 + 26.0).max(86.0);
-        let pill_rect = Rect::from_center_size(mid, Vec2::new(pill_w, 22.0));
+        let pill_w = (label.len() as f32 * 6.8 + 26.0).max(86.0) * z;
+        let pill_rect = Rect::from_center_size(mid, Vec2::new(pill_w, pill_h));
         let pill_resp = ui.interact(
             pill_rect,
             ui.id().with(("edge-pill", &edge_id)),
             Sense::click(),
         );
-        painter.rect_filled(pill_rect, CornerRadius::same(11), theme::SURFACE_CONTAINER);
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same(pill_round),
+            theme::SURFACE_CONTAINER,
+        );
         theme::stroke_rect(
             &painter,
             pill_rect,
-            11,
+            pill_round,
             if is_selected || pill_resp.hovered() {
                 color
             } else {
@@ -244,15 +256,15 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             },
         );
         painter.circle_filled(
-            Pos2::new(pill_rect.min.x + 10.0, pill_rect.center().y),
-            3.0,
+            Pos2::new(pill_rect.min.x + 10.0 * z, pill_rect.center().y),
+            3.0 * z,
             color,
         );
         painter.text(
-            Pos2::new(pill_rect.min.x + 18.0, pill_rect.center().y),
+            Pos2::new(pill_rect.min.x + 18.0 * z, pill_rect.center().y),
             egui::Align2::LEFT_CENTER,
             &label,
-            theme::mono_font(11.0),
+            theme::mono_font((11.0 * z).max(6.0)),
             theme::ON_SURFACE,
         );
         if pill_resp.clicked() {
@@ -377,6 +389,7 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                 {
                     let next = app.camera.zoom - 0.1;
                     app.camera.set_zoom(next);
+                    app.user_panned_canvas = true;
                 }
 
                 ui.label(
@@ -392,6 +405,7 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                 {
                     let next = app.camera.zoom + 0.1;
                     app.camera.set_zoom(next);
+                    app.user_panned_canvas = true;
                 }
 
                 let (div_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
@@ -494,13 +508,30 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
     }
 }
 
-fn render_machine_card_contents(
+/// Renders a 100% static, zoom-invariant Machine Card whose internal geometry, fonts,
+/// icons, progress bars, badges, and module rows scale strictly uniformly by `z`.
+#[allow(clippy::too_many_arguments)]
+fn render_static_machine_card(
     app: &mut RsnmApp,
     ui: &mut Ui,
+    painter: &egui::Painter,
+    card_rect: Rect,
+    z: f32,
     node: &NodeCard,
     is_drop_hovered: bool,
     toggle_module_cmd: &mut Option<(NodeId, String, bool)>,
 ) {
+    let srect = |x: f32, y: f32, w: f32, h: f32| -> Rect {
+        Rect::from_min_size(
+            Pos2::new(card_rect.min.x + x * z, card_rect.min.y + y * z),
+            Vec2::new(w * z, h * z),
+        )
+    };
+    let spos = |x: f32, y: f32| -> Pos2 {
+        Pos2::new(card_rect.min.x + x * z, card_rect.min.y + y * z)
+    };
+    let round_u8 = |r: f32| -> u8 { (r * z).round().clamp(1.0, 24.0) as u8 };
+
     let tel = app.snapshot.telemetry.get(&node.id).cloned();
     let state = app
         .snapshot
@@ -525,7 +556,9 @@ fn render_machine_card_contents(
         || display_name.to_lowercase().contains("data");
     let os_icon_color = if is_mini {
         theme::STATUS_RUNTIME
-    } else if tel.as_ref().is_some_and(rsnm_protocol::HardwareTelemetry::has_dedicated_gpu)
+    } else if tel
+        .as_ref()
+        .is_some_and(rsnm_protocol::HardwareTelemetry::has_dedicated_gpu)
         || display_name.to_lowercase().contains("rtx")
     {
         theme::STATUS_GPU
@@ -533,98 +566,111 @@ fn render_machine_card_contents(
         theme::PRIMARY
     };
 
-    // Row 1: OS Icon + Title + Status Pill
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (icon_box, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-        ui.painter()
-            .rect_filled(icon_box, CornerRadius::same(5), theme::SURFACE_HIGH);
-        theme::stroke_rect(ui.painter(), icon_box, 5, theme::OUTLINE_VARIANT);
-        icons::paint_os_icon(
-            ui.painter(),
-            icon_box.shrink(5.0),
-            tel.as_ref().map_or(node.os, |t| t.os),
-            is_mini,
-            os_icon_color,
-        );
+    // === Row 1: OS Icon + Title + Status Pill ===
+    let icon_box = srect(10.0, 10.0, 24.0, 24.0);
+    let r5 = round_u8(5.0);
+    painter.rect_filled(icon_box, CornerRadius::same(r5), theme::SURFACE_HIGH);
+    theme::stroke_rect(painter, icon_box, r5, theme::OUTLINE_VARIANT);
+    icons::paint_os_icon(
+        painter,
+        icon_box.shrink(5.0 * z),
+        tel.as_ref().map_or(node.os, |t| t.os),
+        is_mini,
+        os_icon_color,
+    );
 
-        ui.label(
-            RichText::new(&display_name)
-                .font(theme::headline_font(13.5))
-                .color(theme::ON_SURFACE),
-        );
+    painter.text(
+        spos(40.0, 22.0),
+        egui::Align2::LEFT_CENTER,
+        truncate_str(&display_name, 16),
+        theme::headline_font((13.0 * z).max(6.0)),
+        theme::ON_SURFACE,
+    );
 
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (bg, fg, dot) = match state {
-                NodeConnectionState::Ready => (
-                    theme::STATUS_RUNNING_CONTAINER,
-                    theme::ON_STATUS_RUNNING,
-                    theme::STATUS_RUNNING,
-                ),
-                NodeConnectionState::Syncing => (
-                    theme::STATUS_WARNING_CONTAINER,
-                    theme::ON_STATUS_WARNING,
-                    theme::STATUS_WARNING,
-                ),
-                NodeConnectionState::Offline => (
-                    theme::STATUS_IDLE_CONTAINER,
-                    theme::ON_STATUS_IDLE,
-                    theme::STATUS_IDLE,
-                ),
-                NodeConnectionState::Error => (
-                    theme::STATUS_ERROR_CONTAINER,
-                    theme::ON_STATUS_ERROR,
-                    theme::STATUS_ERROR,
-                ),
-            };
-            theme::pill_badge(
-                ui,
-                state.badge_label(),
-                bg,
-                fg,
-                dot.gamma_multiply(0.35),
-                Some(dot),
-                true,
-            );
-        });
-    });
+    // Compact right-aligned Status Pill (`● Mesh Ready` / `● Offline` / `● Error`)
+    let (pill_bg, pill_fg, pill_dot) = match state {
+        NodeConnectionState::Ready => (
+            theme::STATUS_RUNNING_CONTAINER,
+            theme::ON_STATUS_RUNNING,
+            theme::STATUS_RUNNING,
+        ),
+        NodeConnectionState::Syncing => (
+            theme::STATUS_WARNING_CONTAINER,
+            theme::ON_STATUS_WARNING,
+            theme::STATUS_WARNING,
+        ),
+        NodeConnectionState::Offline => (
+            theme::STATUS_IDLE_CONTAINER,
+            theme::ON_STATUS_IDLE,
+            theme::STATUS_IDLE,
+        ),
+        NodeConnectionState::Error => (
+            theme::STATUS_ERROR_CONTAINER,
+            theme::ON_STATUS_ERROR,
+            theme::STATUS_ERROR,
+        ),
+    };
+    let badge_text = state.badge_label();
+    let badge_galley = painter.layout_no_wrap(
+        badge_text.to_owned(),
+        theme::ui_font((10.5 * z).max(5.5)),
+        pill_fg,
+    );
+    let badge_w = badge_galley.size().x + 24.0 * z;
+    let badge_h = 18.0 * z;
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(spos(270.0, 0.0).x - badge_w, spos(0.0, 13.0).y),
+        Vec2::new(badge_w, badge_h),
+    );
+    let pill_r = round_u8(9.0);
+    painter.rect_filled(badge_rect, CornerRadius::same(pill_r), pill_bg);
+    theme::stroke_rect(painter, badge_rect, pill_r, pill_dot.gamma_multiply(0.35));
+    painter.circle_filled(
+        Pos2::new(badge_rect.min.x + 9.0 * z, badge_rect.center().y),
+        2.8 * z,
+        pill_dot,
+    );
+    painter.galley(
+        Pos2::new(
+            badge_rect.min.x + 16.0 * z,
+            badge_rect.center().y - badge_galley.size().y * 0.5,
+        ),
+        badge_galley,
+        pill_fg,
+    );
 
-    // Row 2: IP Address + RTT Latency
-    ui.horizontal(|ui| {
-        ui.add_space(30.0);
-        let ip_only = display_addr
-            .split(':')
-            .next()
-            .unwrap_or(&display_addr);
-        ui.label(
-            RichText::new(ip_only)
-                .font(theme::mono_font(11.0))
-                .color(theme::ON_SURFACE_MUTED),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let rtt = tel.as_ref().map_or(0.0, |t| t.rtt_ms);
-            let rtt_str = if state == NodeConnectionState::Offline {
-                "offline".to_owned()
-            } else if node.is_local {
-                "0.2 ms".to_owned()
-            } else {
-                format!("{rtt:.1} ms")
-            };
-            ui.label(
-                RichText::new(rtt_str)
-                    .font(theme::mono_font(11.0))
-                    .color(if state == NodeConnectionState::Offline {
-                        theme::ON_SURFACE_MUTED
-                    } else {
-                        theme::STATUS_RUNNING
-                    }),
-            );
-        });
-    });
+    // === Row 2: IP Address + RTT Latency ===
+    let ip_only = display_addr.split(':').next().unwrap_or(&display_addr);
+    painter.text(
+        spos(40.0, 42.0),
+        egui::Align2::LEFT_CENTER,
+        ip_only,
+        theme::mono_font((10.5 * z).max(5.5)),
+        theme::ON_SURFACE_MUTED,
+    );
+    let rtt = tel.as_ref().map_or(0.0, |t| t.rtt_ms);
+    let rtt_str = if state == NodeConnectionState::Offline {
+        "offline".to_owned()
+    } else if state == NodeConnectionState::Error {
+        "lost".to_owned()
+    } else if node.is_local {
+        "0.2 ms".to_owned()
+    } else {
+        format!("{rtt:.1} ms")
+    };
+    painter.text(
+        spos(270.0, 42.0),
+        egui::Align2::RIGHT_CENTER,
+        rtt_str,
+        theme::mono_font((10.5 * z).max(5.5)),
+        match state {
+            NodeConnectionState::Offline => theme::ON_SURFACE_MUTED,
+            NodeConnectionState::Error => theme::STATUS_ERROR,
+            _ => theme::STATUS_RUNNING,
+        },
+    );
 
-    ui.add_space(4.0);
-
-    // Row 3: Live Resource Telemetry Strip (`CPU`, `RAM`, `GPU`)
+    // === Row 3: Live Resource Telemetry Strip (`CPU`, `RAM`, `GPU`) ===
     let (cpu_frac, cpu_txt, ram_frac, ram_txt, gpu_frac, gpu_txt, gpu_color) = match &tel {
         Some(t) => {
             let cf = (t.cpu_usage_pct / 100.0).clamp(0.0, 1.0);
@@ -660,34 +706,56 @@ fn render_machine_card_contents(
         ),
     };
 
-    egui::Frame::NONE
-        .fill(theme::SURFACE_LOW)
-        .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            let bar_w = (ui.available_width() - 122.0).max(40.0);
-            telemetry_bar_row(ui, "CPU", bar_w, cpu_frac, theme::PRIMARY, &cpu_txt, theme::ON_SURFACE);
-            telemetry_bar_row(ui, "RAM", bar_w, ram_frac, theme::STATUS_RUNTIME, &ram_txt, theme::ON_SURFACE);
-            telemetry_bar_row(
-                ui,
-                "GPU",
-                bar_w,
-                gpu_frac,
-                gpu_color,
-                &gpu_txt,
-                if gpu_color == theme::STATUS_GPU {
-                    theme::ON_STATUS_GPU
-                } else {
-                    theme::ON_SURFACE_MUTED
-                },
+    let strip_rect = srect(10.0, 56.0, 260.0, 68.0);
+    let r6 = round_u8(6.0);
+    painter.rect_filled(strip_rect, CornerRadius::same(r6), theme::SURFACE_LOW);
+    theme::stroke_rect(painter, strip_rect, r6, theme::OUTLINE_VARIANT);
+
+    let bar_r = round_u8(3.0);
+    let rows = [
+        ("CPU", 69.0_f32, cpu_frac, theme::PRIMARY, cpu_txt.as_str(), theme::ON_SURFACE),
+        ("RAM", 90.0_f32, ram_frac, theme::STATUS_RUNTIME, ram_txt.as_str(), theme::ON_SURFACE),
+        (
+            "GPU",
+            111.0_f32,
+            gpu_frac,
+            gpu_color,
+            gpu_txt.as_str(),
+            if gpu_color == theme::STATUS_GPU {
+                theme::ON_STATUS_GPU
+            } else {
+                theme::ON_SURFACE_MUTED
+            },
+        ),
+    ];
+    for (lbl, row_y, frac, col, val, val_col) in rows {
+        painter.text(
+            spos(18.0, row_y),
+            egui::Align2::LEFT_CENTER,
+            lbl,
+            theme::ui_font((10.0 * z).max(5.0)),
+            theme::ON_SURFACE_MUTED,
+        );
+        let track = srect(48.0, row_y - 3.0, 134.0, 6.0);
+        painter.rect_filled(track, CornerRadius::same(bar_r), theme::SURFACE_HIGHEST);
+        let clamped = frac.clamp(0.0, 1.0);
+        if clamped > 0.005 {
+            let fill = Rect::from_min_size(
+                track.min,
+                Vec2::new(track.width() * clamped, track.height()),
             );
-        });
+            painter.rect_filled(fill, CornerRadius::same(bar_r), col);
+        }
+        painter.text(
+            spos(262.0, row_y),
+            egui::Align2::RIGHT_CENTER,
+            val,
+            theme::mono_font((10.5 * z).max(5.5)),
+            val_col,
+        );
+    }
 
-    ui.add_space(6.0);
-
-    // Row 4: Assigned Modules Drop Zone
+    // === Row 4: Assigned Modules Drop Zone ===
     let assigned_modules: Vec<ModuleInstance> = app
         .graph
         .modules
@@ -697,77 +765,58 @@ fn render_machine_card_contents(
         .collect();
 
     if assigned_modules.is_empty() {
-        let drop_hint = if is_drop_hovered {
-            "Release to assign module here"
-        } else {
-            "Drop modules here"
-        };
-        egui::Frame::NONE
-            .fill(theme::SURFACE_LOW)
-            .stroke(Stroke::new(
-                1.0_f32,
-                if is_drop_hovered {
-                    theme::PRIMARY
-                } else {
-                    theme::OUTLINE_VARIANT
-                },
-            ))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 8))
-            .show(ui, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(drop_hint)
-                            .font(theme::ui_font(11.5))
-                            .color(if is_drop_hovered {
-                                theme::SECONDARY
-                            } else {
-                                theme::ON_SURFACE_MUTED
-                            }),
-                    );
-                });
-            });
+        let drop_rect = srect(10.0, 132.0, 260.0, 32.0);
+        painter.rect_filled(drop_rect, CornerRadius::same(r6), theme::SURFACE_LOW);
+        theme::stroke_rect(
+            painter,
+            drop_rect,
+            r6,
+            if is_drop_hovered {
+                theme::PRIMARY
+            } else {
+                theme::OUTLINE_VARIANT
+            },
+        );
+        painter.text(
+            drop_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if is_drop_hovered {
+                "Release to assign module here"
+            } else {
+                "Drop modules here"
+            },
+            theme::ui_font((11.0 * z).max(5.5)),
+            if is_drop_hovered {
+                theme::SECONDARY
+            } else {
+                theme::ON_SURFACE_MUTED
+            },
+        );
     } else {
-        for module in &assigned_modules {
-            render_assigned_module_row(app, ui, node, module, toggle_module_cmd);
-            ui.add_space(4.0);
+        for (mi, module) in assigned_modules.iter().enumerate() {
+            let row_y = 132.0 + (mi as f32) * 38.0;
+            let row_rect = srect(10.0, row_y, 260.0, 32.0);
+            render_static_module_row(
+                app,
+                ui,
+                painter,
+                row_rect,
+                z,
+                node,
+                module,
+                toggle_module_cmd,
+            );
         }
     }
 }
 
-fn telemetry_bar_row(
-    ui: &mut Ui,
-    label: &str,
-    bar_w: f32,
-    fraction: f32,
-    bar_color: Color32,
-    value: &str,
-    value_color: Color32,
-) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add_sized(
-            [28.0, 14.0],
-            egui::Label::new(
-                RichText::new(label)
-                    .font(theme::ui_font(10.5))
-                    .color(theme::ON_SURFACE_MUTED),
-            ),
-        );
-        theme::resource_bar(ui, bar_w, fraction, bar_color);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .font(theme::mono_font(11.0))
-                    .color(value_color),
-            );
-        });
-    });
-}
-
-fn render_assigned_module_row(
+#[allow(clippy::too_many_arguments)]
+fn render_static_module_row(
     app: &mut RsnmApp,
     ui: &mut Ui,
+    painter: &egui::Painter,
+    row_rect: Rect,
+    z: f32,
     node: &NodeCard,
     module: &ModuleInstance,
     toggle_module_cmd: &mut Option<(NodeId, String, bool)>,
@@ -805,15 +854,18 @@ fn render_assigned_module_row(
         }
     };
 
-    let row_size = Vec2::new(ui.available_width(), 32.0);
-    let (row_rect, row_resp) = ui.allocate_exact_size(row_size, Sense::click_and_drag());
+    let row_resp = ui.interact(
+        row_rect,
+        ui.id().with(("mod-row", &module.id)),
+        Sense::click_and_drag(),
+    );
 
-    let painter = ui.painter();
-    painter.rect_filled(row_rect, CornerRadius::same(6), theme::SURFACE_HIGH);
+    let r6 = (6.0 * z).round().clamp(2.0, 14.0) as u8;
+    painter.rect_filled(row_rect, CornerRadius::same(r6), theme::SURFACE_HIGH);
     theme::stroke_rect(
         painter,
         row_rect,
-        6,
+        r6,
         if row_resp.hovered() && !is_selected {
             theme::PRIMARY.gamma_multiply(0.6)
         } else {
@@ -821,35 +873,43 @@ fn render_assigned_module_row(
         },
     );
 
-    // Drag grip + status dot + name
-    let grip_rect = Rect::from_min_size(row_rect.min + Vec2::new(6.0, 9.0), Vec2::splat(14.0));
+    // Drag grip + status dot + module name
+    let grip_rect = Rect::from_min_size(
+        row_rect.min + Vec2::new(6.0 * z, 9.0 * z),
+        Vec2::splat(14.0 * z),
+    );
     icons::paint_action_icon(painter, grip_rect, ActionIcon::DragGrip, theme::ON_SURFACE_MUTED);
-    painter.circle_filled(Pos2::new(grip_rect.max.x + 6.0, row_rect.center().y), 3.5, dot_col);
+    painter.circle_filled(
+        Pos2::new(grip_rect.max.x + 6.0 * z, row_rect.center().y),
+        3.5 * z,
+        dot_col,
+    );
 
     painter.text(
-        Pos2::new(grip_rect.max.x + 15.0, row_rect.center().y),
+        Pos2::new(grip_rect.max.x + 15.0 * z, row_rect.center().y),
         egui::Align2::LEFT_CENTER,
-        truncate_str(&module.name, 19),
-        theme::ui_font(11.5),
+        truncate_str(&module.name, 18),
+        theme::ui_font((11.5 * z).max(5.5)),
         theme::ON_SURFACE,
     );
 
     // Right-aligned Stop/Play button
     let btn_rect = Rect::from_min_size(
-        Pos2::new(row_rect.max.x - 24.0, row_rect.center().y - 10.0),
-        Vec2::splat(20.0),
+        Pos2::new(row_rect.max.x - 24.0 * z, row_rect.center().y - 10.0 * z),
+        Vec2::splat(20.0 * z),
     );
     let btn_resp = ui.interact(
         btn_rect,
         ui.id().with(("mod-action", &module.id)),
         Sense::click(),
     );
+    let r4 = (4.0 * z).round().clamp(1.0, 10.0) as u8;
     if btn_resp.hovered() {
-        painter.rect_filled(btn_rect, CornerRadius::same(4), theme::SURFACE_BRIGHT);
+        painter.rect_filled(btn_rect, CornerRadius::same(r4), theme::SURFACE_BRIGHT);
     }
     icons::paint_action_icon(
         painter,
-        btn_rect.shrink(4.0),
+        btn_rect.shrink(4.0 * z),
         if is_running {
             ActionIcon::Stop
         } else {
@@ -868,23 +928,26 @@ fn render_assigned_module_row(
     // Either Amber "⚠ No GPU" badge OR monospace `:port`
     if has_no_gpu_warning {
         let warn_rect = Rect::from_min_size(
-            Pos2::new(btn_rect.min.x - 62.0, row_rect.center().y - 9.0),
-            Vec2::new(58.0, 18.0),
+            Pos2::new(btn_rect.min.x - 62.0 * z, row_rect.center().y - 9.0 * z),
+            Vec2::new(58.0 * z, 18.0 * z),
         );
-        painter.rect_filled(warn_rect, CornerRadius::same(4), theme::STATUS_WARNING_CONTAINER);
+        painter.rect_filled(warn_rect, CornerRadius::same(r4), theme::STATUS_WARNING_CONTAINER);
         theme::stroke_rect(
             painter,
             warn_rect,
-            4,
+            r4,
             theme::STATUS_WARNING.gamma_multiply(0.45),
         );
-        let tri = Rect::from_min_size(warn_rect.min + Vec2::new(4.0, 3.0), Vec2::splat(11.0));
+        let tri = Rect::from_min_size(
+            warn_rect.min + Vec2::new(4.0 * z, 3.0 * z),
+            Vec2::splat(11.0 * z),
+        );
         icons::paint_action_icon(painter, tri, ActionIcon::Warning, theme::ON_STATUS_WARNING);
         painter.text(
-            Pos2::new(tri.max.x + 3.0, warn_rect.center().y),
+            Pos2::new(tri.max.x + 3.0 * z, warn_rect.center().y),
             egui::Align2::LEFT_CENTER,
             "No GPU",
-            theme::ui_font(10.0),
+            theme::ui_font((10.0 * z).max(5.0)),
             theme::ON_STATUS_WARNING,
         );
     } else if let Some(port) = module.primary_port() {
@@ -894,10 +957,10 @@ fn render_assigned_module_row(
             ModuleCategory::AppDebug => theme::ON_SURFACE_MUTED,
         };
         painter.text(
-            Pos2::new(btn_rect.min.x - 6.0, row_rect.center().y),
+            Pos2::new(btn_rect.min.x - 6.0 * z, row_rect.center().y),
             egui::Align2::RIGHT_CENTER,
             format!(":{port}"),
-            theme::mono_font(11.0),
+            theme::mono_font((11.0 * z).max(5.5)),
             port_col,
         );
     }
