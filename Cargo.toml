@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rsnm-protocol",
+    "crates/rsnm-node",
+    "crates/rsnm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["R.S.N.M Contributors"]
+
+[workspace.dependencies]
+rsnm-protocol = { path = "crates/rsnm-protocol" }
+rsnm-node = { path = "crates/rsnm-node" }
+
+anyhow = "1.0"
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6.0"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.31"
+flate2 = "1.1"
+hex = "0.4"
+ignore = "0.4"
+libc = "0.2"
+mdns-sd = "0.13"
+notify = "8.0"
+nvml-wrapper = "0.10"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rmp-serde = "1.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+sysinfo = "0.33"
+tar = "0.4"
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+undocumented_unsafe_blocks = "deny"
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

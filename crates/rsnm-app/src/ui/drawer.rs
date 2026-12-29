@@ -1,0 +1,535 @@
+//! 216px Collapsible Bottom Drawer: Unified Logs, Active Tunnels & Endpoints, and Toolchains & Workloads.
+
+use chrono::{Local, TimeZone};
+use egui::epaint::CornerRadius;
+use egui::{Margin, RichText, Sense, Stroke, Ui, Vec2};
+use rsnm_protocol::{LogStream, ModuleCategory, TunnelProtocol};
+
+use crate::app::RsnmApp;
+use crate::controller::ControllerCommand;
+use crate::icons::{self, ActionIcon};
+use crate::state::{DrawerTab, LogFilter};
+use crate::theme;
+
+/// Renders the bottom telemetry & logs drawer.
+pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
+    // === Drawer Tab Bar (36px) ===
+    egui::Frame::NONE
+        .fill(theme::SURFACE_LOW)
+        .inner_margin(Margin::symmetric(12, 0))
+        .show(ui, |ui| {
+            ui.set_min_height(34.0);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+
+                let tunnel_count = app
+                    .snapshot
+                    .active_tunnels
+                    .len()
+                    .max(app.graph.edges.len());
+                let tc_count: usize = app
+                    .snapshot
+                    .telemetry
+                    .values()
+                    .map(|t| t.installed_toolchains.len())
+                    .sum::<usize>()
+                    + app.snapshot.running_modules.len();
+
+                drawer_tab_button(
+                    ui,
+                    &mut app.drawer_tab,
+                    DrawerTab::UnifiedLogs,
+                    "Unified Logs",
+                    app.logs.len(),
+                );
+                drawer_tab_button(
+                    ui,
+                    &mut app.drawer_tab,
+                    DrawerTab::ActiveTunnels,
+                    "Active Tunnels & Endpoints",
+                    tunnel_count,
+                );
+                drawer_tab_button(
+                    ui,
+                    &mut app.drawer_tab,
+                    DrawerTab::ToolchainsWorkloads,
+                    "Toolchains & Workloads",
+                    tc_count,
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    if theme::square_icon_button(
+                        ui,
+                        22.0,
+                        if app.drawer_collapsed {
+                            "Expand drawer"
+                        } else {
+                            "Collapse drawer"
+                        },
+                        |p, r, c| {
+                            icons::paint_action_icon(
+                                p,
+                                r,
+                                if app.drawer_collapsed {
+                                    ActionIcon::ChevronRight
+                                } else {
+                                    ActionIcon::ChevronDown
+                                },
+                                c,
+                            );
+                        },
+                    )
+                    .clicked()
+                    {
+                        app.drawer_collapsed = !app.drawer_collapsed;
+                    }
+
+                    if app.drawer_tab == DrawerTab::UnifiedLogs && !app.drawer_collapsed {
+                        for filter in [
+                            LogFilter::Runtime,
+                            LogFilter::AiGpu,
+                            LogFilter::Adb,
+                            LogFilter::All,
+                        ] {
+                            let active = app.log_filter == filter;
+                            let btn = egui::Button::new(
+                                RichText::new(filter.label())
+                                    .font(theme::ui_font(11.0))
+                                    .color(if active {
+                                        theme::ON_SURFACE
+                                    } else {
+                                        theme::ON_SURFACE_MUTED
+                                    }),
+                            )
+                            .fill(if active {
+                                theme::SURFACE_HIGH
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(0.0, 20.0));
+                            if ui.add(btn).clicked() {
+                                app.log_filter = filter;
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+    if app.drawer_collapsed {
+        return;
+    }
+
+    ui.separator();
+
+    // === Drawer Body ===
+    egui::Frame::NONE
+        .fill(theme::SURFACE_LOWEST)
+        .show(ui, |ui| match app.drawer_tab {
+            DrawerTab::UnifiedLogs => render_logs_tab(app, ui),
+            DrawerTab::ActiveTunnels => render_tunnels_tab(app, ui),
+            DrawerTab::ToolchainsWorkloads => render_toolchains_tab(app, ui),
+        });
+}
+
+fn drawer_tab_button(
+    ui: &mut Ui,
+    current: &mut DrawerTab,
+    tab: DrawerTab,
+    label: &str,
+    count: usize,
+) {
+    let active = *current == tab;
+    let resp = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let lbl = ui.add(
+            egui::Button::new(
+                RichText::new(label)
+                    .font(theme::ui_font(12.0))
+                    .color(if active {
+                        theme::ON_SURFACE
+                    } else {
+                        theme::ON_SURFACE_MUTED
+                    }),
+            )
+            .frame(false),
+        );
+        egui::Frame::NONE
+            .fill(theme::SURFACE_HIGHEST)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(6, 1))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(count.to_string())
+                        .font(theme::mono_font(10.5))
+                        .color(theme::ON_SURFACE_MUTED),
+                );
+            });
+        lbl
+    });
+
+    if resp.inner.clicked() {
+        *current = tab;
+    }
+
+    if active {
+        let r = resp.response.rect;
+        ui.painter().line_segment(
+            [
+                egui::Pos2::new(r.min.x, r.max.y + 5.0),
+                egui::Pos2::new(r.max.x, r.max.y + 5.0),
+            ],
+            Stroke::new(2.0_f32, theme::PRIMARY),
+        );
+    }
+}
+
+fn render_logs_tab(app: &RsnmApp, ui: &mut Ui) {
+    egui::ScrollArea::vertical()
+        .stick_to_bottom(true)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+
+                    for entry in &app.logs {
+                        let matches_filter = match app.log_filter {
+                            LogFilter::All => true,
+                            LogFilter::Adb => {
+                                entry.category == ModuleCategory::AppDebug
+                                    || entry.line.to_lowercase().contains("adb")
+                                    || entry.module_label.to_lowercase().contains("emulator")
+                            }
+                            LogFilter::AiGpu => entry.category == ModuleCategory::AiGpu,
+                            LogFilter::Runtime => entry.category == ModuleCategory::PortableRuntime,
+                        };
+                        if !matches_filter {
+                            continue;
+                        }
+
+                        let ts = format_timestamp(entry.timestamp_ms);
+                        let (node_bg, node_fg) = match entry.category {
+                            ModuleCategory::AiGpu => {
+                                (theme::STATUS_GPU_CONTAINER, theme::ON_STATUS_GPU)
+                            }
+                            ModuleCategory::PortableRuntime => {
+                                (theme::STATUS_RUNTIME_CONTAINER, theme::ON_STATUS_RUNTIME)
+                            }
+                            ModuleCategory::AppDebug => {
+                                (theme::STATUS_RUNNING_CONTAINER, theme::ON_STATUS_RUNNING)
+                            }
+                        };
+                        let text_col = match entry.stream {
+                            LogStream::Stderr => theme::ON_STATUS_ERROR,
+                            LogStream::System if entry.line.to_lowercase().contains("failed") || entry.line.to_lowercase().contains("skipped") => {
+                                theme::ON_STATUS_WARNING
+                            }
+                            _ => theme::ON_SURFACE,
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new(ts)
+                                    .font(theme::mono_font(11.5))
+                                    .color(theme::ON_SURFACE_MUTED),
+                            );
+                            egui::Frame::NONE
+                                .fill(node_bg)
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&entry.node_name)
+                                            .font(theme::mono_font(11.0))
+                                            .color(node_fg),
+                                    );
+                                });
+                            ui.label(
+                                RichText::new(format!("[{}]", entry.module_label))
+                                    .font(theme::mono_font(11.5))
+                                    .color(theme::ON_SURFACE_MUTED),
+                            );
+                            ui.label(
+                                RichText::new(&entry.line)
+                                    .font(theme::mono_font(11.5))
+                                    .color(text_col),
+                            );
+                        });
+                    }
+                });
+        });
+}
+
+fn render_tunnels_tab(app: &RsnmApp, ui: &mut Ui) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Table Header
+            egui::Frame::NONE
+                .fill(theme::SURFACE_LOW)
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    egui::Grid::new("tunnels-hdr")
+                        .num_columns(7)
+                        .min_col_width(100.0)
+                        .show(ui, |ui| {
+                            for h in [
+                                "Local URL / Port",
+                                "Target Machine",
+                                "Remote Port",
+                                "Direction",
+                                "Protocol",
+                                "Status",
+                                "Copy",
+                            ] {
+                                ui.label(
+                                    RichText::new(h)
+                                        .font(theme::ui_font(11.0))
+                                        .color(theme::ON_SURFACE_MUTED),
+                                );
+                            }
+                            ui.end_row();
+                        });
+                });
+
+            ui.separator();
+
+            egui::Frame::NONE
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    egui::Grid::new("tunnels-rows")
+                        .num_columns(7)
+                        .min_col_width(100.0)
+                        .spacing(Vec2::new(10.0, 6.0))
+                        .show(ui, |ui| {
+                            if !app.snapshot.active_tunnels.is_empty() {
+                                for t in &app.snapshot.active_tunnels {
+                                    ui.label(
+                                        RichText::new(&t.local_endpoint)
+                                            .font(theme::mono_font(11.5))
+                                            .color(theme::ON_SURFACE),
+                                    );
+                                    ui.label(
+                                        RichText::new(&t.target_node_name)
+                                            .font(theme::ui_font(11.5))
+                                            .color(theme::ON_SURFACE),
+                                    );
+                                    ui.label(
+                                        RichText::new(t.remote_port.to_string())
+                                            .font(theme::mono_font(11.5))
+                                            .color(theme::ON_SURFACE_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(t.direction.short_label())
+                                            .font(theme::ui_font(11.0))
+                                            .color(theme::ON_SURFACE_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(t.protocol.label())
+                                            .font(theme::mono_font(11.5))
+                                            .color(protocol_text_color(t.protocol)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Active ({} B)",
+                                            t.bytes_tx.saturating_add(t.bytes_rx)
+                                        ))
+                                        .font(theme::ui_font(11.0))
+                                        .color(theme::STATUS_RUNNING),
+                                    );
+                                    if theme::square_icon_button(ui, 20.0, "Copy endpoint", |p, r, c| {
+                                        icons::paint_action_icon(p, r, ActionIcon::Copy, c);
+                                    })
+                                    .clicked()
+                                    {
+                                        ui.ctx().copy_text(t.local_endpoint.clone());
+                                    }
+                                    ui.end_row();
+                                }
+                            } else {
+                                // Show planned topology edges ready to activate on Start Session.
+                                for edge in &app.graph.edges {
+                                    let target_name = app
+                                        .graph
+                                        .nodes
+                                        .iter()
+                                        .find(|n| n.id == edge.to_node_id)
+                                        .map_or(edge.to_node_id.as_str(), |n| n.name.as_str());
+                                    let endpoint = format!("localhost:{}", edge.local_port);
+                                    ui.label(
+                                        RichText::new(&endpoint)
+                                            .font(theme::mono_font(11.5))
+                                            .color(theme::ON_SURFACE),
+                                    );
+                                    ui.label(
+                                        RichText::new(target_name)
+                                            .font(theme::ui_font(11.5))
+                                            .color(theme::ON_SURFACE),
+                                    );
+                                    ui.label(
+                                        RichText::new(edge.remote_port.to_string())
+                                            .font(theme::mono_font(11.5))
+                                            .color(theme::ON_SURFACE_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(edge.direction.short_label())
+                                            .font(theme::ui_font(11.0))
+                                            .color(theme::ON_SURFACE_MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(edge.protocol.label())
+                                            .font(theme::mono_font(11.5))
+                                            .color(protocol_text_color(edge.protocol)),
+                                    );
+                                    ui.label(
+                                        RichText::new("Planned")
+                                            .font(theme::ui_font(11.0))
+                                            .color(theme::ON_SURFACE_MUTED),
+                                    );
+                                    if theme::square_icon_button(ui, 20.0, "Copy endpoint", |p, r, c| {
+                                        icons::paint_action_icon(p, r, ActionIcon::Copy, c);
+                                    })
+                                    .clicked()
+                                    {
+                                        ui.ctx().copy_text(endpoint);
+                                    }
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+        });
+}
+
+fn render_toolchains_tab(app: &RsnmApp, ui: &mut Ui) {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::NONE
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    for module in &app.graph.modules {
+                        let running = app.snapshot.running_modules.contains(&module.id);
+                        let host_name = app
+                            .graph
+                            .nodes
+                            .iter()
+                            .find(|n| n.id == module.assigned_node_id)
+                            .map_or(module.assigned_node_id.as_str(), |n| n.name.as_str());
+                        let tc_str = module
+                            .required_toolchain
+                            .map_or("Native Sandbox", |t| t.display_name());
+
+                        egui::Frame::NONE
+                            .fill(theme::SURFACE_CONTAINER)
+                            .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dot_r.center(),
+                                        3.5,
+                                        if running {
+                                            theme::STATUS_RUNTIME
+                                        } else {
+                                            theme::STATUS_IDLE
+                                        },
+                                    );
+                                    ui.label(
+                                        RichText::new(&module.name)
+                                            .font(theme::mono_font(11.5))
+                                            .color(theme::ON_SURFACE),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{tc_str} • {host_name}"))
+                                            .font(theme::ui_font(11.5))
+                                            .color(theme::ON_SURFACE_MUTED),
+                                    );
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if theme::square_icon_button(
+                                                ui,
+                                                22.0,
+                                                "Stop workload",
+                                                |p, r, c| {
+                                                    icons::paint_action_icon(
+                                                        p,
+                                                        r,
+                                                        ActionIcon::Stop,
+                                                        c,
+                                                    );
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                app.controller.send(
+                                                    ControllerCommand::StopModule {
+                                                        node_id: module.assigned_node_id.clone(),
+                                                        module_id: module.id.clone(),
+                                                    },
+                                                );
+                                            }
+                                            if theme::square_icon_button(
+                                                ui,
+                                                22.0,
+                                                "Restart workload",
+                                                |p, r, c| {
+                                                    icons::paint_action_icon(
+                                                        p,
+                                                        r,
+                                                        ActionIcon::Refresh,
+                                                        c,
+                                                    );
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                app.controller.send(
+                                                    ControllerCommand::RestartModule {
+                                                        node_id: module.assigned_node_id.clone(),
+                                                        module_id: module.id.clone(),
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                });
+        });
+}
+
+fn protocol_text_color(proto: TunnelProtocol) -> egui::Color32 {
+    match proto {
+        TunnelProtocol::Adb | TunnelProtocol::Dap | TunnelProtocol::VmService | TunnelProtocol::DevTools => {
+            theme::ON_STATUS_RUNNING
+        }
+        TunnelProtocol::AiApi => theme::ON_STATUS_GPU,
+        TunnelProtocol::LlamaRpc => theme::ON_STATUS_WARNING,
+        TunnelProtocol::Tcp => theme::ON_STATUS_RUNTIME,
+    }
+}
+
+fn format_timestamp(ms: u64) -> String {
+    let secs = i64::try_from(ms / 1000).unwrap_or(0);
+    let nanos = u32::try_from((ms % 1000) * 1_000_000).unwrap_or(0);
+    Local
+        .timestamp_opt(secs, nanos)
+        .single()
+        .map_or_else(|| "00:00:00.000".to_owned(), |dt| dt.format("%H:%M:%S%.3f").to_string())
+}

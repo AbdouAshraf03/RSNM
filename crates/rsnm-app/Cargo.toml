@@ -1,0 +1,25 @@
+[package]
+name = "rsnm-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native pure-Rust eframe/egui desktop GUI for Resource Share Node Mesh (R.S.N.M)"
+
+[lints]
+workspace = true
+
+[dependencies]
+rsnm-protocol.workspace = true
+rsnm-node.workspace = true
+
+anyhow.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
