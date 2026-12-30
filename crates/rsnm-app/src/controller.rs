@@ -110,6 +110,21 @@ impl Drop for ControllerHandle {
 
 /// Starts the embedded local `NodeAgent` and background mesh controller inside the Tokio runtime.
 pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<ControllerHandle> {
+    spawn_mesh_controller_inner(runtime, !cfg!(test))
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_mesh_controller_with_mdns(
+    runtime: &tokio::runtime::Handle,
+    enable_mdns: bool,
+) -> Result<ControllerHandle> {
+    spawn_mesh_controller_inner(runtime, enable_mdns)
+}
+
+fn spawn_mesh_controller_inner(
+    runtime: &tokio::runtime::Handle,
+    enable_mdns: bool,
+) -> Result<ControllerHandle> {
     let cancel = CancellationToken::new();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControllerCommand>(64);
     let (log_tx, log_rx) = mpsc::channel::<LogEvent>(512);
@@ -127,7 +142,7 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
             bind_addr: SocketAddr::from(([0, 0, 0, 0], rsnm_node::DEFAULT_QUIC_PORT)),
             pairing_token: DEFAULT_PAIRING_TOKEN.to_owned(),
             paths: paths.clone(),
-            enable_mdns: !cfg!(test),
+            enable_mdns,
         };
         match NodeAgent::start(primary_cfg) {
             Ok(a) => a,
@@ -136,7 +151,7 @@ pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<Control
                 bind_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
                 pairing_token: DEFAULT_PAIRING_TOKEN.to_owned(),
                 paths,
-                enable_mdns: !cfg!(test),
+                enable_mdns,
             })?,
         }
     };

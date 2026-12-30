@@ -595,7 +595,14 @@ pub fn plan_execution(
     }
 
     // Step Phase C: Start provider modules & open tunnels as their provider becomes live.
+    let local_node_id = graph
+        .nodes
+        .iter()
+        .find(|n| n.is_local)
+        .map(|n| n.id.clone());
     let mut opened_edges: HashSet<&str> = HashSet::new();
+    let mut opened_ports: HashSet<(NodeId, u16, u16)> = HashSet::new();
+
     for mod_id in ordered_modules {
         let Some(module) = module_map.get(mod_id) else {
             continue;
@@ -608,12 +615,17 @@ pub fn plan_execution(
             rpc_endpoints,
         });
 
-        // Immediately open any tunnel whose target provider module just started.
+        // Immediately open any explicit edge tunnel whose target provider module just started.
         for edge in &graph.edges {
             if edge.to_module_id == mod_id
                 && edge.from_node_id != edge.to_node_id
                 && opened_edges.insert(edge.id.as_str())
             {
+                opened_ports.insert((
+                    edge.to_node_id.clone(),
+                    edge.local_port,
+                    edge.remote_port,
+                ));
                 steps.push(ExecutionStep::OpenTunnel {
                     edge_id: edge.id.clone(),
                     from_node_id: edge.from_node_id.clone(),
@@ -623,6 +635,35 @@ pub fn plan_execution(
                     local_port: edge.local_port,
                     remote_port: edge.remote_port,
                 });
+            }
+        }
+
+        // Also open declared port forwards for standalone remote modules not already wired by an edge
+        // (e.g., Remote LLM API :11434, DevTools :9100, or custom forwarded services).
+        let is_remote = node_map
+            .get(&module.assigned_node_id)
+            .is_some_and(|n| !n.is_local);
+        if is_remote && let Some(ref local_id) = local_node_id {
+            for port in &module.ports {
+                if port.local_port == 0 || port.remote_port == 0 {
+                    continue;
+                }
+                let key = (
+                    module.assigned_node_id.clone(),
+                    port.local_port,
+                    port.remote_port,
+                );
+                if opened_ports.insert(key) {
+                    steps.push(ExecutionStep::OpenTunnel {
+                        edge_id: format!("port-{}-{}", module.id, port.local_port),
+                        from_node_id: local_id.clone(),
+                        to_node_id: module.assigned_node_id.clone(),
+                        direction: port.direction,
+                        protocol: port.protocol,
+                        local_port: port.local_port,
+                        remote_port: port.remote_port,
+                    });
+                }
             }
         }
     }

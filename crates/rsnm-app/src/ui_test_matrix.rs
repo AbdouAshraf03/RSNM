@@ -653,3 +653,255 @@ async fn tc_e2e_01_02_03_04_05_presets_resizing_hidpi_and_active_exit_guard() {
     // Silence unused BTreeMap import check if any
     let _check: BTreeMap<String, String> = BTreeMap::new();
 }
+
+/// Live end-to-end verification of the full `rsnm-app` desktop GUI + `MeshController`
+/// against a real remote `rsnm-node` running on another PC on the LAN.
+///
+/// Run with:
+/// `cargo test -p rsnm-app live_real_lan_pc_end_to_end -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "requires a live remote rsnm-node on the LAN"]
+async fn live_real_lan_pc_end_to_end() {
+    let token = std::env::var("RSNM_TOKEN")
+        .unwrap_or_else(|_| rsnm_node::DEFAULT_PAIRING_TOKEN.to_owned());
+
+    let handle = tokio::runtime::Handle::current();
+    let Ok(ctrl) = crate::controller::spawn_mesh_controller_with_mdns(&handle, true) else {
+        panic!("spawn_mesh_controller_with_mdns should succeed");
+    };
+    let ctx = Context::default();
+    theme::apply_stitch_theme(&ctx);
+    let mut app = RsnmApp::new_with_controller(ctrl);
+    app.load_preset(PresetKind::Custom);
+
+    // 1. Wait for zero-config LAN mDNS discovery inside the real GUI controller.
+    let mut discovered = None;
+    for _ in 0..40 {
+        app.poll_async_updates();
+        let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
+        if let Some(peer) = app.snapshot.discovered_peers.first().cloned() {
+            discovered = Some(peer);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let Some(remote_peer) = discovered else {
+        panic!("No remote rsnm-node discovered on LAN via mDNS within 6s");
+    };
+    println!(
+        "[APP-LIVE 1/6] mDNS discovered '{}' ({}) @ {}",
+        remote_peer.hostname, remote_peer.os, remote_peer.address
+    );
+
+    // 2. Add a NodeCard for the discovered PC and pair via the GUI controller command.
+    let remote_id = NodeId::new("node-real-lan-pc");
+    app.graph.nodes.push(NodeCard {
+        id: remote_id.clone(),
+        name: remote_peer.hostname.clone(),
+        address: remote_peer.address.to_string(),
+        os: remote_peer.os,
+        is_local: false,
+        position: [360.0, 80.0],
+        state: NodeConnectionState::Offline,
+    });
+    app.controller.send(ControllerCommand::PairPeer {
+        address: remote_peer.address.to_string(),
+        token,
+        slot_node_id: Some(remote_id.clone()),
+    });
+
+    let mut paired = false;
+    for _ in 0..40 {
+        app.poll_async_updates();
+        let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
+        if app.snapshot.peer_states.get(&remote_id) == Some(&NodeConnectionState::Ready)
+            && let Some(tel) = app.snapshot.telemetry.get(&remote_id)
+        {
+            println!(
+                "[APP-LIVE 2/6] Paired '{}' ({}) | CPU {} cores ({:.1}%) | RAM {}/{} MiB | RTT {:.2}ms",
+                tel.hostname,
+                tel.os_version,
+                tel.cpu_cores,
+                tel.cpu_usage_pct,
+                tel.ram_used_mb,
+                tel.ram_total_mb,
+                tel.rtt_ms
+            );
+            paired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(paired, "Failed to pair real remote PC {}", remote_peer.address);
+
+    // 3. Hardware mismatch check on real CPU-only remote PC.
+    let remote_tel = app.snapshot.telemetry.get(&remote_id).cloned();
+    let remote_has_gpu = remote_tel.as_ref().is_some_and(|t| t.gpu.is_some());
+    let remote_os = remote_tel.as_ref().map_or(remote_peer.os, |t| t.os);
+
+    if !remote_has_gpu {
+        let mut gpu_mod = app
+            .palette
+            .iter()
+            .find(|t| t.kind == ModuleKind::GpuRpcWorker)
+            .map_or_else(
+                || app.palette[0].instantiate(remote_id.clone()),
+                |t| t.instantiate(remote_id.clone()),
+            );
+        gpu_mod.requires_gpu = true;
+        app.graph.modules.push(gpu_mod);
+        let Ok(plan) = rsnm_protocol::plan_execution(
+            &app.graph,
+            &app.snapshot.telemetry,
+        ) else {
+            panic!("plan_execution should succeed");
+        };
+        assert!(
+            !plan.issues.is_empty(),
+            "expected Amber GPU hardware mismatch warning on CPU-only remote PC"
+        );
+        println!(
+            "[APP-LIVE 3/6] Verified hardware mismatch warning on CPU-only PC: {}",
+            plan.issues[0].message
+        );
+    } else {
+        println!("[APP-LIVE 3/6] Remote PC has dedicated GPU — skipping CPU-only mismatch check");
+    }
+
+    // 4. Configure a real workspace + OS-aware remote module + tunnel, then run StartSession!
+    let Ok(tmp_ws) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    assert!(std::fs::write(tmp_ws.path().join("app_live.txt"), "RSNM_GUI_SYNC_OK\n").is_ok());
+
+    app.graph.project_root = tmp_ws.path().display().to_string();
+    app.graph.modules.clear();
+    app.graph.edges.clear();
+
+    let live_cmd = if remote_os == OsKind::Windows {
+        "cmd /C echo RSNM_GUI_LIVE_OK && echo ENV_CHECK=%RSNM_APP_E2E% && type app_live.txt && ping -n 20 127.0.0.1 >nul"
+    } else {
+        "sh -c 'echo RSNM_GUI_LIVE_OK; echo ENV_CHECK=$RSNM_APP_E2E; cat app_live.txt; sleep 20'"
+    };
+
+    let mut live_mod = app.palette[0].instantiate(remote_id.clone());
+    live_mod.name = "Real Remote Worker".to_owned();
+    live_mod.command = live_cmd.to_owned();
+    live_mod.required_toolchain = None;
+    live_mod.requires_gpu = false;
+    live_mod.sync_workspace = true;
+    live_mod.ports = vec![PortMapping {
+        local_port: 47610,
+        remote_port: 47610,
+        direction: TunnelDirection::LocalForward,
+        protocol: TunnelProtocol::Tcp,
+    }];
+    live_mod
+        .env
+        .insert("RSNM_APP_E2E".to_owned(), "REAL_LAN_PASS".to_owned());
+    app.graph.modules.push(live_mod);
+    app.graph.auto_wire_edges();
+
+    app.controller.send(ControllerCommand::StartSession {
+        graph: app.graph.clone(),
+    });
+
+    let mut saw_live_log = false;
+    let mut saw_env_log = false;
+    let mut saw_synced_file = false;
+    let mut saw_tunnel = false;
+    for _ in 0..60 {
+        app.poll_async_updates();
+        let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
+        for log in &app.logs {
+            if log.line.contains("RSNM_GUI_LIVE_OK") {
+                saw_live_log = true;
+            }
+            if log.line.contains("ENV_CHECK=REAL_LAN_PASS") {
+                saw_env_log = true;
+            }
+            if log.line.contains("RSNM_GUI_SYNC_OK") {
+                saw_synced_file = true;
+            }
+        }
+        if app
+            .snapshot
+            .active_tunnels
+            .iter()
+            .any(|t| t.remote_port == 47610)
+        {
+            saw_tunnel = true;
+        }
+        if app.snapshot.session_active
+            && saw_live_log
+            && saw_env_log
+            && saw_synced_file
+            && saw_tunnel
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(app.snapshot.session_active, "expected session_active=true");
+    assert!(saw_live_log, "expected RSNM_GUI_LIVE_OK in GUI unified logs");
+    assert!(saw_env_log, "expected ENV_CHECK=REAL_LAN_PASS in GUI unified logs");
+    assert!(saw_synced_file, "expected RSNM_GUI_SYNC_OK from synced workspace on remote PC");
+    assert!(saw_tunnel, "expected active tunnel on port 47610 in GUI Tunnels drawer");
+    println!(
+        "[APP-LIVE 4/6] GUI StartSession verified: workspace synced, remote cmd running, \
+         env + file output streamed into Unified Logs, active tunnel :47610 open"
+    );
+
+    // 5. Test live TestConnection + full 4-zone UI rendering across zoom levels & inspector/drawer tabs.
+    app.controller.send(ControllerCommand::TestConnection {
+        node_id: remote_id.clone(),
+    });
+    for _ in 0..25 {
+        app.poll_async_updates();
+        if app
+            .status_toast
+            .as_deref()
+            .is_some_and(|s| s.contains("Connection OK"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let toast = app.status_toast.clone().unwrap_or_default();
+    assert!(
+        toast.contains("Connection OK"),
+        "expected TestConnection RTT feedback toast, got: '{toast}'"
+    );
+
+    for zoom in [0.55_f32, 1.0_f32, 1.6_f32] {
+        app.camera.zoom = zoom;
+        app.selection = Some(Selection::Machine(remote_id.clone()));
+        app.drawer_tab = DrawerTab::UnifiedLogs;
+        let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
+        app.drawer_tab = DrawerTab::ActiveTunnels;
+        let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.25);
+        app.drawer_tab = DrawerTab::ToolchainsWorkloads;
+        let _ = render_frame(&mut app, &ctx, Vec2::new(1280.0, 720.0), 1.0);
+    }
+    println!("[APP-LIVE 5/6] TestConnection ('{toast}') + 4-zone UI zoom/DPI rendering verified");
+
+    // 6. StopAll cleanly tears down remote module + tunnel on remote PC.
+    app.controller.send(ControllerCommand::StopAll);
+    for _ in 0..40 {
+        app.poll_async_updates();
+        let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
+        if !app.snapshot.session_active && app.snapshot.active_tunnels.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !app.snapshot.session_active,
+        "expected session_active=false after StopAll"
+    );
+    assert!(
+        app.snapshot.active_tunnels.is_empty(),
+        "expected 0 active tunnels after StopAll"
+    );
+    println!("[APP-LIVE 6/6] GUI StopAll cleanly stopped remote process & tunnels on real PC!");
+}
