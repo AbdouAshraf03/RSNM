@@ -11,28 +11,13 @@ use crate::telemetry::{HardwareTelemetry, OsKind};
 use crate::toolchain::ToolchainKind;
 use crate::tunnel::{TunnelDirection, TunnelProtocol};
 
-/// Built-in declarative session presets.
+/// Mesh preset classification (custom user-authored topologies).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PresetKind {
     #[default]
-    FlutterSplit,
-    MultiService,
-    DistributedAi,
+    #[serde(other)]
     Custom,
-}
-
-impl PresetKind {
-    /// Display label for the top bar segmented preset selector.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::FlutterSplit => "Flutter Split",
-            Self::MultiService => "Multi-Service",
-            Self::DistributedAi => "Distributed AI",
-            Self::Custom => "Custom",
-        }
-    }
 }
 
 /// Live connection state of a machine node in the mesh.
@@ -671,72 +656,119 @@ pub fn plan_execution(
     Ok(ExecutionPlan { issues, steps })
 }
 
-const FLUTTER_SPLIT_TOML: &str = include_str!("../../../presets/flutter_split.toml");
-const MULTI_SERVICE_TOML: &str = include_str!("../../../presets/multi_service.toml");
-const DISTRIBUTED_AI_TOML: &str = include_str!("../../../presets/distributed_ai.toml");
-
-/// Loads one of the built-in declarative presets embedded in the binary.
-pub fn load_builtin_preset(preset: PresetKind) -> Result<MeshGraph, ProtocolError> {
-    let raw = match preset {
-        PresetKind::FlutterSplit => FLUTTER_SPLIT_TOML,
-        PresetKind::MultiService => MULTI_SERVICE_TOML,
-        PresetKind::DistributedAi => DISTRIBUTED_AI_TOML,
-        PresetKind::Custom => {
-            return Ok(MeshGraph {
-                project_name: "custom-mesh".to_owned(),
-                project_root: ".".to_owned(),
-                active_preset: PresetKind::Custom,
-                nodes: vec![NodeCard {
-                    id: NodeId::new("node-local"),
-                    name: format!("Local Host — {}", OsKind::current().short_label()),
-                    address: "127.0.0.1:47470".to_owned(),
-                    os: OsKind::current(),
-                    is_local: true,
-                    position: [240.0, 140.0],
-                    state: NodeConnectionState::Ready,
-                }],
-                modules: Vec::new(),
-                edges: Vec::new(),
-            });
+impl MeshGraph {
+    /// Creates a clean default mesh containing only the local machine card.
+    #[must_use]
+    pub fn new_default(project_name: impl Into<String>) -> Self {
+        Self {
+            project_name: project_name.into(),
+            project_root: ".".to_owned(),
+            active_preset: PresetKind::Custom,
+            nodes: vec![NodeCard {
+                id: NodeId::new("node-local"),
+                name: format!("Local Host — {}", OsKind::current().short_label()),
+                address: "127.0.0.1:47470".to_owned(),
+                os: OsKind::current(),
+                is_local: true,
+                position: [240.0, 140.0],
+                state: NodeConnectionState::Ready,
+            }],
+            modules: Vec::new(),
+            edges: Vec::new(),
         }
-    };
-
-    toml::from_str::<MeshGraph>(raw).map_err(|e| ProtocolError::PresetParse(e.to_string()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn all_builtin_presets_parse_and_plan_topologically() {
-        for preset in [
-            PresetKind::FlutterSplit,
-            PresetKind::MultiService,
-            PresetKind::DistributedAi,
-            PresetKind::Custom,
-        ] {
-            let graph = load_builtin_preset(preset);
-            assert!(graph.is_ok(), "failed to parse preset {preset:?}");
-            if let Ok(g) = graph {
-                let plan = plan_execution(&g, &HashMap::new());
-                assert!(plan.is_ok(), "failed to plan preset {preset:?}");
-            }
+    fn test_module(id: &str, node: &str, kind: ModuleKind, requires_gpu: bool) -> ModuleInstance {
+        ModuleInstance {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            kind,
+            category: if requires_gpu {
+                ModuleCategory::AiGpu
+            } else {
+                ModuleCategory::AppDebug
+            },
+            assigned_node_id: NodeId::new(node),
+            command: "echo ok".to_owned(),
+            working_dir: ".".to_owned(),
+            required_toolchain: None,
+            sdk_version: String::new(),
+            isolated_cache: true,
+            cpu_limit_pct: 100,
+            ram_limit_mb: 0,
+            requires_gpu,
+            ports: Vec::new(),
+            env: BTreeMap::new(),
+            gpu_acceleration: requires_gpu,
+            mirror_screen: false,
+            sync_workspace: false,
+            status: ModuleStatus::Idle,
+            warning: None,
         }
     }
 
     #[test]
+    fn default_mesh_creates_local_node_and_plans_cleanly() {
+        let graph = MeshGraph::new_default("my-mesh");
+        assert_eq!(graph.project_name, "my-mesh");
+        assert_eq!(graph.nodes.len(), 1);
+        assert!(graph.nodes[0].is_local);
+        assert!(graph.modules.is_empty());
+        assert!(graph.edges.is_empty());
+        let plan = plan_execution(&graph, &HashMap::new());
+        assert!(plan.is_ok());
+    }
+
+    #[test]
     fn planner_warns_when_gpu_module_placed_on_cpu_only_node_and_orders_rpc_first() {
-        let Ok(graph) = load_builtin_preset(PresetKind::FlutterSplit) else {
-            panic!("preset should parse");
-        };
+        let mut graph = MeshGraph::new_default("ai-test");
+        graph.nodes.push(NodeCard {
+            id: NodeId::new("node-worker"),
+            name: "Worker".to_owned(),
+            address: "192.168.1.50:47470".to_owned(),
+            os: OsKind::Linux,
+            is_local: false,
+            position: [560.0, 140.0],
+            state: NodeConnectionState::Ready,
+        });
+        graph.modules.push(test_module(
+            "mod-llm-server",
+            "node-local",
+            ModuleKind::RemoteLlmServer,
+            true,
+        ));
+        graph.modules.push(test_module(
+            "mod-gpu-rpc",
+            "node-worker",
+            ModuleKind::GpuRpcWorker,
+            true,
+        ));
+        graph.edges.push(TunnelEdge {
+            id: "edge-rpc".to_owned(),
+            from_node_id: NodeId::new("node-local"),
+            to_node_id: NodeId::new("node-worker"),
+            from_module_id: "mod-llm-server".to_owned(),
+            to_module_id: "mod-gpu-rpc".to_owned(),
+            label: "RPC :50052".to_owned(),
+            protocol: TunnelProtocol::LlamaRpc,
+            direction: TunnelDirection::LocalForward,
+            local_port: 50052,
+            remote_port: 50052,
+            active: false,
+        });
+
         let Ok(plan) = plan_execution(&graph, &HashMap::new()) else {
             panic!("plan should succeed");
         };
 
         assert!(plan.issues.iter().any(|i| i.code == "NO_GPU"));
 
-        // Verify GpuRpcWorker starts BEFORE Llama.cpp LLM (8B) master.
+        // Verify GpuRpcWorker starts BEFORE Llama.cpp LLM master.
         let rpc_pos = plan.steps.iter().position(|s| {
             matches!(s, ExecutionStep::StartModule { module_id, .. } if module_id == "mod-gpu-rpc")
         });
@@ -749,21 +781,43 @@ mod tests {
 
     #[test]
     fn planner_detects_dependency_cycles() {
-        let Ok(mut graph) = load_builtin_preset(PresetKind::MultiService) else {
-            panic!("preset should parse");
-        };
-        // Create cycle: mod-db -> mod-frontend -> mod-backend -> mod-db
+        let mut graph = MeshGraph::new_default("cycle-test");
+        graph.modules.push(test_module(
+            "mod-a",
+            "node-local",
+            ModuleKind::CustomCommand,
+            false,
+        ));
+        graph.modules.push(test_module(
+            "mod-b",
+            "node-local",
+            ModuleKind::CustomCommand,
+            false,
+        ));
         graph.edges.push(TunnelEdge {
-            id: "edge-cycle".to_owned(),
-            from_node_id: NodeId::new("node-data"),
+            id: "edge-ab".to_owned(),
+            from_node_id: NodeId::new("node-local"),
             to_node_id: NodeId::new("node-local"),
-            from_module_id: "mod-db".to_owned(),
-            to_module_id: "mod-frontend".to_owned(),
-            label: "Cycle".to_owned(),
+            from_module_id: "mod-a".to_owned(),
+            to_module_id: "mod-b".to_owned(),
+            label: "A->B".to_owned(),
             protocol: TunnelProtocol::Tcp,
-            direction: TunnelDirection::PeerToPeer,
-            local_port: 9999,
-            remote_port: 9999,
+            direction: TunnelDirection::LocalForward,
+            local_port: 8001,
+            remote_port: 8001,
+            active: false,
+        });
+        graph.edges.push(TunnelEdge {
+            id: "edge-ba".to_owned(),
+            from_node_id: NodeId::new("node-local"),
+            to_node_id: NodeId::new("node-local"),
+            from_module_id: "mod-b".to_owned(),
+            to_module_id: "mod-a".to_owned(),
+            label: "B->A".to_owned(),
+            protocol: TunnelProtocol::Tcp,
+            direction: TunnelDirection::LocalForward,
+            local_port: 8002,
+            remote_port: 8002,
             active: false,
         });
 

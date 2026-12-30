@@ -377,6 +377,15 @@ impl Default for AddMachineModal {
     }
 }
 
+/// Modal state for creating or saving a named mesh configuration (`Save As` / `New Mesh`).
+#[derive(Debug, Clone, Default)]
+pub struct SaveMeshModal {
+    pub open: bool,
+    pub create_blank: bool,
+    pub name: String,
+    pub error_msg: Option<String>,
+}
+
 /// Modal state for `+ Custom Command` in the left palette.
 #[derive(Debug, Clone)]
 pub struct CustomCommandModal {

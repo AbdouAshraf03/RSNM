@@ -3076,6 +3076,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -3127,7 +3128,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.27",
  "tokio",
- "toml",
 ]
 
 [[package]]

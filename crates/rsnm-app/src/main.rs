@@ -7,6 +7,7 @@ mod app;
 mod controller;
 mod icons;
 mod state;
+mod storage;
 mod theme;
 mod ui;
 #[cfg(test)]

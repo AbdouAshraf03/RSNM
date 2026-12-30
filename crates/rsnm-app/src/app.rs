@@ -1,23 +1,25 @@
 //! Root `eframe::App` state and 4-zone workbench layout assembly.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use egui::epaint::Margin;
 use egui::{Context, Stroke};
 use rsnm_protocol::{
-    LogEvent, MeshGraph, OsKind, PresetKind, ValidationIssue, load_builtin_preset, plan_execution,
+    LogEvent, MeshGraph, NodeId, OsKind, ValidationIssue, plan_execution,
 };
 
-use crate::controller::{ControllerHandle, ControllerSnapshot};
+use crate::controller::{ControllerCommand, ControllerHandle, ControllerSnapshot};
 use crate::state::{
     AddMachineModal, CanvasCamera, ConfirmDialogs, CustomCommandModal, DragPayload, DrawerTab,
-    InspectorFormState, InspectorTab, LogFilter, PaletteTemplate, Selection,
+    InspectorFormState, InspectorTab, LogFilter, PaletteTemplate, SaveMeshModal, Selection,
     default_palette_templates,
 };
-use crate::{theme, ui};
+use crate::{storage, theme, ui};
 
 const MAX_LOG_LINES: usize = 500;
+const DEFAULT_MESH_NAME: &str = "default-mesh";
 
 /// Main Resource Share Node Mesh (R.S.N.M) desktop application state.
 pub struct RsnmApp {
@@ -25,6 +27,8 @@ pub struct RsnmApp {
     pub snapshot: ControllerSnapshot,
     pub graph: MeshGraph,
     pub saved_projects: BTreeMap<String, MeshGraph>,
+    pub meshes_dir: Option<PathBuf>,
+    pub mesh_dirty: bool,
     pub palette: Vec<PaletteTemplate>,
     pub module_search: String,
     pub collapsed_sections: [bool; 3],
@@ -47,6 +51,7 @@ pub struct RsnmApp {
     pub validation_issues: Vec<ValidationIssue>,
     pub add_machine_modal: AddMachineModal,
     pub custom_cmd_modal: CustomCommandModal,
+    pub save_mesh_modal: SaveMeshModal,
     pub confirm_dialogs: ConfirmDialogs,
     pub status_toast: Option<String>,
 }
@@ -62,59 +67,71 @@ impl std::fmt::Debug for RsnmApp {
 }
 
 impl RsnmApp {
-    /// Initializes the Stitch-themed desktop app with the default `Flutter Split` preset.
+    /// Initializes the Stitch-themed desktop app, loading any saved meshes from `~/.rsnm/meshes/`.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, controller: ControllerHandle) -> Self {
         theme::apply_stitch_theme(&cc.egui_ctx);
-        Self::new_with_controller(controller)
+        let dir = storage::default_meshes_dir().ok();
+        Self::new_with_controller_and_dir(controller, dir)
     }
 
-    /// Initializes [`RsnmApp`] state without requiring an OS window (used by both GUI & headless UI tests).
+    /// Initializes [`RsnmApp`] state without requiring an OS window (used by headless UI tests).
+    #[cfg(test)]
     #[must_use]
     pub fn new_with_controller(controller: ControllerHandle) -> Self {
+        Self::new_with_controller_and_dir(controller, None)
+    }
+
+    /// Initializes [`RsnmApp`] backed by an explicit mesh storage directory.
+    #[must_use]
+    pub fn new_with_controller_and_dir(
+        controller: ControllerHandle,
+        meshes_dir: Option<PathBuf>,
+    ) -> Self {
         let snapshot = controller.snapshot_rx.borrow().clone();
 
-        let mut saved_projects = BTreeMap::new();
-        for preset in [
-            PresetKind::FlutterSplit,
-            PresetKind::MultiService,
-            PresetKind::DistributedAi,
-        ] {
-            if let Ok(mut g) = load_builtin_preset(preset) {
-                sync_local_node_metadata(&mut g, &snapshot);
-                saved_projects.insert(g.project_name.clone(), g);
-            }
+        let (mut saved_projects, last_active) = meshes_dir
+            .as_deref()
+            .map(storage::load_meshes_from_dir)
+            .unwrap_or_default();
+
+        for g in saved_projects.values_mut() {
+            sync_local_node_metadata(g, &snapshot);
         }
 
-        let graph = saved_projects
-            .get("flutter-ai")
-            .cloned()
-            .unwrap_or_else(|| MeshGraph {
-                project_name: "flutter-ai".to_owned(),
-                project_root: ".".to_owned(),
-                active_preset: PresetKind::Custom,
-                nodes: Vec::new(),
-                modules: Vec::new(),
-                edges: Vec::new(),
+        let graph = last_active
+            .as_deref()
+            .and_then(|name| saved_projects.get(name).cloned())
+            .or_else(|| saved_projects.values().next().cloned())
+            .unwrap_or_else(|| {
+                let mut g = MeshGraph::new_default(DEFAULT_MESH_NAME);
+                sync_local_node_metadata(&mut g, &snapshot);
+                saved_projects.insert(g.project_name.clone(), g.clone());
+                g
             });
 
         let initial_selection = graph
             .modules
-            .iter()
-            .find(|m| m.id == "mod-emulator")
-            .or_else(|| graph.modules.first())
-            .map(|m| Selection::Module(m.id.clone()));
+            .first()
+            .map(|m| Selection::Module(m.id.clone()))
+            .or_else(|| graph.nodes.first().map(|n| Selection::Machine(n.id.clone())));
+        let initial_tab = match &initial_selection {
+            Some(Selection::Module(_)) => InspectorTab::Module,
+            _ => InspectorTab::HostMachine,
+        };
 
         let mut app = Self {
             controller,
             snapshot,
             graph,
             saved_projects,
+            meshes_dir,
+            mesh_dirty: false,
             palette: default_palette_templates(),
             module_search: String::new(),
             collapsed_sections: [false; 3],
             selection: initial_selection,
-            inspector_tab: InspectorTab::Module,
+            inspector_tab: initial_tab,
             inspector_form: InspectorFormState::default(),
             drawer_tab: DrawerTab::UnifiedLogs,
             drawer_collapsed: false,
@@ -132,6 +149,7 @@ impl RsnmApp {
             validation_issues: Vec::new(),
             add_machine_modal: AddMachineModal::default(),
             custom_cmd_modal: CustomCommandModal::default(),
+            save_mesh_modal: SaveMeshModal::default(),
             confirm_dialogs: ConfirmDialogs::default(),
             status_toast: None,
         };
@@ -139,7 +157,99 @@ impl RsnmApp {
         app
     }
 
-    /// Switches to another saved project, persisting the current project's graph state first.
+    /// Saves the current mesh topology to disk (`~/.rsnm/meshes/<name>.toml`).
+    pub fn save_current_mesh(&mut self) -> bool {
+        self.saved_projects
+            .insert(self.graph.project_name.clone(), self.graph.clone());
+
+        let Some(dir) = self.meshes_dir.clone() else {
+            self.mesh_dirty = false;
+            self.status_toast = Some(format!("Saved mesh '{}'", self.graph.project_name));
+            return true;
+        };
+
+        match storage::save_mesh_to_dir(&dir, &self.graph) {
+            Ok(path) => {
+                self.mesh_dirty = false;
+                self.status_toast = Some(format!(
+                    "Saved mesh '{}' → {}",
+                    self.graph.project_name,
+                    path.display()
+                ));
+                true
+            }
+            Err(err) => {
+                self.status_toast = Some(format!("Failed to save mesh: {err}"));
+                false
+            }
+        }
+    }
+
+    /// Renames/saves a copy of the current mesh under `new_name` and persists it to disk.
+    pub fn save_mesh_as(&mut self, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.graph.project_name = trimmed.to_owned();
+        self.save_current_mesh()
+    }
+
+    /// Creates a fresh blank mesh containing only the local machine, selects it, and saves it.
+    pub fn create_new_mesh(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.saved_projects
+            .insert(self.graph.project_name.clone(), self.graph.clone());
+        let mut fresh = MeshGraph::new_default(trimmed);
+        sync_local_node_metadata(&mut fresh, &self.snapshot);
+        self.selection = fresh
+            .nodes
+            .first()
+            .map(|n| Selection::Machine(n.id.clone()));
+        self.inspector_tab = InspectorTab::HostMachine;
+        self.graph = fresh;
+        self.camera = CanvasCamera::default();
+        self.needs_initial_fit = true;
+        self.user_panned_canvas = false;
+        self.recompute_validation();
+        self.save_current_mesh()
+    }
+
+    /// Deletes a saved mesh from memory and disk, switching to another mesh if it was active.
+    pub fn delete_saved_mesh(&mut self, project_name: &str) -> bool {
+        if self.saved_projects.len() <= 1 {
+            self.status_toast = Some("Cannot delete the only remaining mesh".to_owned());
+            return false;
+        }
+        self.saved_projects.remove(project_name);
+        if let Some(dir) = &self.meshes_dir {
+            let _ = storage::delete_mesh_from_dir(dir, project_name);
+        }
+        if self.graph.project_name == project_name
+            && let Some(next_name) = self.saved_projects.keys().next().cloned()
+            && let Some(mut next) = self.saved_projects.get(&next_name).cloned()
+        {
+            sync_local_node_metadata(&mut next, &self.snapshot);
+            self.graph = next;
+            self.selection = self
+                .graph
+                .nodes
+                .first()
+                .map(|n| Selection::Machine(n.id.clone()));
+            self.inspector_tab = InspectorTab::HostMachine;
+            self.camera = CanvasCamera::default();
+            self.needs_initial_fit = true;
+            self.mesh_dirty = false;
+            self.recompute_validation();
+        }
+        self.status_toast = Some(format!("Deleted saved mesh '{project_name}'"));
+        true
+    }
+
+    /// Switches to another saved mesh, caching the current mesh state in memory first.
     pub fn switch_project(&mut self, project_name: &str) {
         if self.graph.project_name == project_name {
             return;
@@ -148,30 +258,110 @@ impl RsnmApp {
             .insert(self.graph.project_name.clone(), self.graph.clone());
         if let Some(mut next) = self.saved_projects.get(project_name).cloned() {
             sync_local_node_metadata(&mut next, &self.snapshot);
-            self.selection = next.modules.first().map(|m| Selection::Module(m.id.clone()));
+            self.selection = next
+                .modules
+                .first()
+                .map(|m| Selection::Module(m.id.clone()))
+                .or_else(|| next.nodes.first().map(|n| Selection::Machine(n.id.clone())));
+            self.inspector_tab = match &self.selection {
+                Some(Selection::Module(_)) => InspectorTab::Module,
+                _ => InspectorTab::HostMachine,
+            };
             self.graph = next;
             self.camera = CanvasCamera::default();
             self.needs_initial_fit = true;
             self.user_panned_canvas = false;
+            self.mesh_dirty = false;
             self.recompute_validation();
+            if let Some(dir) = &self.meshes_dir {
+                let _ = storage::save_mesh_to_dir(dir, &self.graph);
+            }
         }
     }
 
-    /// Loads one of the built-in declarative presets while preserving the live local node metadata.
-    pub fn load_preset(&mut self, preset: PresetKind) {
-        self.saved_projects
-            .insert(self.graph.project_name.clone(), self.graph.clone());
-        if let Ok(mut next) = load_builtin_preset(preset) {
-            sync_local_node_metadata(&mut next, &self.snapshot);
-            self.selection = next.modules.first().map(|m| Selection::Module(m.id.clone()));
-            self.saved_projects
-                .insert(next.project_name.clone(), next.clone());
-            self.graph = next;
-            self.camera = CanvasCamera::default();
-            self.needs_initial_fit = true;
-            self.user_panned_canvas = false;
-            self.recompute_validation();
+    /// Removes a non-local machine card from the canvas along with its assigned modules,
+    /// edges, and active QUIC peer connection.
+    pub fn remove_machine(&mut self, node_id: &NodeId) -> bool {
+        let Some(pos) = self.graph.nodes.iter().position(|n| &n.id == node_id) else {
+            return false;
+        };
+        if self.graph.nodes[pos].is_local {
+            self.status_toast = Some("Local host machine cannot be deleted".to_owned());
+            return false;
         }
+
+        let removed_name = self.graph.nodes[pos].name.clone();
+        self.graph.nodes.remove(pos);
+
+        let removed_mod_ids: Vec<String> = self
+            .graph
+            .modules
+            .iter()
+            .filter(|m| &m.assigned_node_id == node_id)
+            .map(|m| m.id.clone())
+            .collect();
+        self.graph.modules.retain(|m| &m.assigned_node_id != node_id);
+        self.graph.edges.retain(|e| {
+            &e.from_node_id != node_id
+                && &e.to_node_id != node_id
+                && !removed_mod_ids.contains(&e.from_module_id)
+                && !removed_mod_ids.contains(&e.to_module_id)
+        });
+
+        self.controller.send(ControllerCommand::RemovePeer {
+            node_id: node_id.clone(),
+        });
+
+        let should_clear = match &self.selection {
+            Some(Selection::Machine(id)) => id == node_id,
+            Some(Selection::Module(mid)) => removed_mod_ids.contains(mid),
+            Some(Selection::Edge(eid)) => !self.graph.edges.iter().any(|e| &e.id == eid),
+            None => false,
+        };
+        if should_clear {
+            self.selection = self
+                .graph
+                .nodes
+                .first()
+                .map(|n| Selection::Machine(n.id.clone()));
+            self.inspector_tab = InspectorTab::HostMachine;
+        }
+
+        self.mesh_dirty = true;
+        self.recompute_validation();
+        self.status_toast = Some(format!("Removed machine '{removed_name}'"));
+        true
+    }
+
+    /// Removes a module from its assigned machine card, stopping it first if running.
+    pub fn remove_module(&mut self, module_id: &str) -> bool {
+        let Some(pos) = self.graph.modules.iter().position(|m| m.id == module_id) else {
+            return false;
+        };
+        let removed = self.graph.modules.remove(pos);
+        if self.snapshot.running_modules.contains(&removed.id) {
+            self.controller.send(ControllerCommand::StopModule {
+                node_id: removed.assigned_node_id.clone(),
+                module_id: removed.id.clone(),
+            });
+        }
+
+        self.graph
+            .edges
+            .retain(|e| e.from_module_id != module_id && e.to_module_id != module_id);
+
+        if matches!(&self.selection, Some(Selection::Module(id)) if id == module_id) {
+            self.selection = Some(Selection::Machine(removed.assigned_node_id));
+            self.inspector_tab = InspectorTab::HostMachine;
+        } else if matches!(&self.selection, Some(Selection::Edge(eid)) if !self.graph.edges.iter().any(|e| &e.id == eid))
+        {
+            self.selection = None;
+        }
+
+        self.mesh_dirty = true;
+        self.recompute_validation();
+        self.status_toast = Some(format!("Removed module '{}'", removed.name));
+        true
     }
 
     /// Runs the topological pre-launch validator against live node telemetry.
@@ -215,6 +405,31 @@ impl RsnmApp {
     /// Renders one complete frame of the 4-zone R.S.N.M workbench.
     pub fn render_ui(&mut self, ctx: &Context) {
         self.poll_async_updates();
+
+        // Keyboard shortcuts: Ctrl+S saves current mesh; Delete removes selected module or remote machine.
+        let modal_open = self.add_machine_modal.open
+            || self.custom_cmd_modal.open
+            || self.save_mesh_modal.open
+            || self.confirm_dialogs.clear_cache.is_some()
+            || self.confirm_dialogs.exit_while_active;
+        if !modal_open && !ctx.wants_keyboard_input() {
+            let save_pressed = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+            if save_pressed {
+                self.save_current_mesh();
+            }
+            let delete_pressed = ctx.input(|i| i.key_pressed(egui::Key::Delete));
+            if delete_pressed {
+                match self.selection.clone() {
+                    Some(Selection::Module(mid)) => {
+                        self.remove_module(&mid);
+                    }
+                    Some(Selection::Machine(nid)) => {
+                        self.remove_machine(&nid);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Intercept OS window close when remote workloads/tunnels are active (TC-E2E-05).
         let has_active_workloads =
@@ -296,10 +511,10 @@ impl RsnmApp {
                 ui::canvas::show(self, ui);
             });
 
-        // Modals (`+ Add Machine`, `+ Custom Command`, Clear Cache Confirm, Exit Confirm)
+        // Modals (`+ Add Machine`, `+ Custom Command`, `Save / New Mesh`, Clear Cache, Exit)
         ui::modals::show(self, ctx);
 
-        // Subtle status toast banner at top-center of canvas when controller or copy triggers feedback.
+        // Subtle status toast banner at top-center of canvas when controller or save triggers feedback.
         if let Some(msg) = self.status_toast.clone() {
             egui::Area::new(egui::Id::new("status-toast"))
                 .anchor(egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, 58.0))

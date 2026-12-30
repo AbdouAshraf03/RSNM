@@ -144,6 +144,8 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
     let mut dropped_on_node: Option<NodeId> = None;
     let mut card_drag_deltas: Vec<(usize, Vec2)> = Vec::new();
     let mut toggle_module_cmd: Option<(NodeId, String, bool)> = None;
+    let mut remove_node_cmd: Option<NodeId> = None;
+    let mut remove_module_cmd: Option<String> = None;
 
     let nodes_len = app.graph.nodes.len();
     for idx in 0..nodes_len {
@@ -188,11 +190,13 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             StrokeKind::Inside,
         );
 
-        // Header drag region for moving the card smoothly on canvas.
-        let header_rect = Rect::from_min_size(
-            card_rect.min,
-            Vec2::new(card_rect.width(), 54.0 * z),
-        );
+        // Header drag region for moving the card smoothly on canvas (leaving top-right delete button free).
+        let header_w = if node.is_local {
+            card_rect.width()
+        } else {
+            (card_rect.width() - 32.0 * z).max(20.0)
+        };
+        let header_rect = Rect::from_min_size(card_rect.min, Vec2::new(header_w, 54.0 * z));
         let header_resp = ui.interact(
             header_rect,
             ui.id().with(("node-card-header", &node.id)),
@@ -217,10 +221,15 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
             &node,
             is_drop_hovered,
             &mut toggle_module_cmd,
+            &mut remove_node_cmd,
+            &mut remove_module_cmd,
         );
     }
 
     // Apply card drags after loop
+    if !card_drag_deltas.is_empty() {
+        app.mesh_dirty = true;
+    }
     for (idx, delta) in card_drag_deltas {
         if let Some(node) = app.graph.nodes.get_mut(idx) {
             node.position[0] += delta.x;
@@ -276,7 +285,7 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
         app.inspector_tab = InspectorTab::Module;
     }
 
-    // Apply module Play/Stop clicks
+    // Apply module Play/Stop clicks & card/module deletion actions
     if let Some((node_id, module_id, is_running)) = toggle_module_cmd {
         if is_running {
             app.controller.send(ControllerCommand::StopModule {
@@ -289,6 +298,12 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                 module_id,
             });
         }
+    }
+    if let Some(mod_id) = remove_module_cmd {
+        app.remove_module(&mod_id);
+    }
+    if let Some(node_id) = remove_node_cmd {
+        app.remove_machine(&node_id);
     }
 
     // Handle Drop of DragPayload onto a Machine Card
@@ -303,12 +318,14 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                 app.graph.auto_wire_edges();
                 app.selection = Some(Selection::Module(new_id));
                 app.inspector_tab = InspectorTab::Module;
+                app.mesh_dirty = true;
                 app.recompute_validation();
             }
             DragPayload::AssignedModule { module_id, .. } => {
                 if app.graph.reassign_module(&module_id, &target_node_id) {
                     app.selection = Some(Selection::Module(module_id));
                     app.inspector_tab = InspectorTab::Module;
+                    app.mesh_dirty = true;
                     app.recompute_validation();
                 }
             }
@@ -520,6 +537,8 @@ fn render_static_machine_card(
     node: &NodeCard,
     is_drop_hovered: bool,
     toggle_module_cmd: &mut Option<(NodeId, String, bool)>,
+    remove_node_cmd: &mut Option<NodeId>,
+    remove_module_cmd: &mut Option<String>,
 ) {
     let srect = |x: f32, y: f32, w: f32, h: f32| -> Rect {
         Rect::from_min_size(
@@ -610,6 +629,40 @@ fn render_static_machine_card(
             theme::STATUS_ERROR,
         ),
     };
+    // Optional top-right Delete Machine button (`×`) for non-local nodes
+    let pill_right_x = if node.is_local {
+        270.0_f32
+    } else {
+        let del_rect = srect(250.0, 12.0, 20.0, 20.0);
+        let del_resp = ui
+            .interact(
+                del_rect,
+                ui.id().with(("node-delete", &node.id)),
+                Sense::click(),
+            )
+            .on_hover_text("Remove machine from mesh");
+        let r4 = round_u8(4.0);
+        if del_resp.hovered() {
+            painter.rect_filled(del_rect, CornerRadius::same(r4), theme::STATUS_ERROR_CONTAINER);
+            theme::stroke_rect(painter, del_rect, r4, theme::STATUS_ERROR.gamma_multiply(0.5));
+        }
+        painter.text(
+            del_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            theme::mono_font((13.0 * z).max(6.5)),
+            if del_resp.hovered() {
+                theme::ON_STATUS_ERROR
+            } else {
+                theme::ON_SURFACE_MUTED
+            },
+        );
+        if del_resp.clicked() {
+            *remove_node_cmd = Some(node.id.clone());
+        }
+        245.0_f32
+    };
+
     let badge_text = state.badge_label();
     let badge_galley = painter.layout_no_wrap(
         badge_text.to_owned(),
@@ -619,7 +672,7 @@ fn render_static_machine_card(
     let badge_w = badge_galley.size().x + 24.0 * z;
     let badge_h = 18.0 * z;
     let badge_rect = Rect::from_min_size(
-        Pos2::new(spos(270.0, 0.0).x - badge_w, spos(0.0, 13.0).y),
+        Pos2::new(spos(pill_right_x, 0.0).x - badge_w, spos(0.0, 13.0).y),
         Vec2::new(badge_w, badge_h),
     );
     let pill_r = round_u8(9.0);
@@ -805,6 +858,7 @@ fn render_static_machine_card(
                 node,
                 module,
                 toggle_module_cmd,
+                remove_module_cmd,
             );
         }
     }
@@ -820,6 +874,7 @@ fn render_static_module_row(
     node: &NodeCard,
     module: &ModuleInstance,
     toggle_module_cmd: &mut Option<(NodeId, String, bool)>,
+    remove_module_cmd: &mut Option<String>,
 ) {
     let is_selected = matches!(&app.selection, Some(Selection::Module(id)) if id == &module.id);
     let is_running = app.snapshot.running_modules.contains(&module.id);
@@ -888,28 +943,58 @@ fn render_static_module_row(
     painter.text(
         Pos2::new(grip_rect.max.x + 15.0 * z, row_rect.center().y),
         egui::Align2::LEFT_CENTER,
-        truncate_str(&module.name, 18),
+        truncate_str(&module.name, 15),
         theme::ui_font((11.5 * z).max(5.5)),
         theme::ON_SURFACE,
     );
 
-    // Right-aligned Stop/Play button
+    // Rightmost Delete (`×`) button on the module row
+    let r4 = (4.0 * z).round().clamp(1.0, 10.0) as u8;
+    let del_rect = Rect::from_min_size(
+        Pos2::new(row_rect.max.x - 22.0 * z, row_rect.center().y - 9.0 * z),
+        Vec2::splat(18.0 * z),
+    );
+    let del_resp = ui
+        .interact(
+            del_rect,
+            ui.id().with(("mod-delete", &module.id)),
+            Sense::click(),
+        )
+        .on_hover_text("Remove module from machine");
+    if del_resp.hovered() {
+        painter.rect_filled(del_rect, CornerRadius::same(r4), theme::STATUS_ERROR_CONTAINER);
+    }
+    painter.text(
+        del_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "×",
+        theme::mono_font((12.0 * z).max(6.0)),
+        if del_resp.hovered() {
+            theme::ON_STATUS_ERROR
+        } else {
+            theme::ON_SURFACE_MUTED
+        },
+    );
+    if del_resp.clicked() {
+        *remove_module_cmd = Some(module.id.clone());
+    }
+
+    // Play/Stop button to the left of Delete (`×`)
     let btn_rect = Rect::from_min_size(
-        Pos2::new(row_rect.max.x - 24.0 * z, row_rect.center().y - 10.0 * z),
-        Vec2::splat(20.0 * z),
+        Pos2::new(del_rect.min.x - 20.0 * z, row_rect.center().y - 9.0 * z),
+        Vec2::splat(18.0 * z),
     );
     let btn_resp = ui.interact(
         btn_rect,
         ui.id().with(("mod-action", &module.id)),
         Sense::click(),
     );
-    let r4 = (4.0 * z).round().clamp(1.0, 10.0) as u8;
     if btn_resp.hovered() {
         painter.rect_filled(btn_rect, CornerRadius::same(r4), theme::SURFACE_BRIGHT);
     }
     icons::paint_action_icon(
         painter,
-        btn_rect.shrink(4.0 * z),
+        btn_rect.shrink(3.5 * z),
         if is_running {
             ActionIcon::Stop
         } else {
@@ -957,15 +1042,15 @@ fn render_static_module_row(
             ModuleCategory::AppDebug => theme::ON_SURFACE_MUTED,
         };
         painter.text(
-            Pos2::new(btn_rect.min.x - 6.0 * z, row_rect.center().y),
+            Pos2::new(btn_rect.min.x - 5.0 * z, row_rect.center().y),
             egui::Align2::RIGHT_CENTER,
             format!(":{port}"),
-            theme::mono_font((11.0 * z).max(5.5)),
+            theme::mono_font((10.5 * z).max(5.5)),
             port_col,
         );
     }
 
-    if row_resp.clicked() && !btn_resp.clicked() {
+    if row_resp.clicked() && !btn_resp.clicked() && !del_resp.clicked() {
         app.selection = Some(Selection::Module(module.id.clone()));
         app.inspector_tab = InspectorTab::Module;
     }

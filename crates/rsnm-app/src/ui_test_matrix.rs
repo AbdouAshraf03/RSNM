@@ -12,8 +12,8 @@ use rsnm_node::{NodeAgent, NodeConfig, NodePaths};
 use rsnm_protocol::{
     GpuTelemetry, GpuVendor, HardwareTelemetry, InstalledToolchain, LogEvent, LogStream,
     ModuleCategory, ModuleKind, NodeCard, NodeConnectionState, NodeId, OsKind, PortMapping,
-    PresetKind, ProvisionProgress, ProvisionStage, ProvisionStrategy, ToolchainKind,
-    TunnelDirection, TunnelProtocol,
+    ProvisionProgress, ProvisionStage, ProvisionStrategy, ToolchainKind, TunnelDirection,
+    TunnelProtocol,
 };
 
 use crate::app::RsnmApp;
@@ -67,34 +67,76 @@ async fn spawn_peer_node(name: &str, token: &str) -> (NodeAgent, tempfile::TempD
 #[tokio::test]
 async fn tc_hdr_01_brand_and_project_switcher() {
     let (mut app, ctx) = new_headless_app();
-    assert_eq!(app.graph.project_name, "flutter-ai");
-    let orig_modules = app.graph.modules.len();
+    assert_eq!(app.graph.project_name, "default-mesh");
+    assert_eq!(app.graph.nodes.len(), 1);
+    assert!(app.graph.nodes[0].is_local);
+    assert!(app.graph.modules.is_empty());
 
     let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
-    app.switch_project("multi-service-dev");
-    assert_eq!(app.graph.project_name, "multi-service-dev");
+    assert!(app.create_new_mesh("home-lab"));
+    assert_eq!(app.graph.project_name, "home-lab");
     let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
 
-    app.switch_project("flutter-ai");
-    assert_eq!(app.graph.project_name, "flutter-ai");
-    assert_eq!(app.graph.modules.len(), orig_modules);
+    app.switch_project("default-mesh");
+    assert_eq!(app.graph.project_name, "default-mesh");
 }
 
 #[tokio::test]
-async fn tc_hdr_02_preset_switching() {
-    let (mut app, ctx) = new_headless_app();
-    for (preset, expected_project) in [
-        (PresetKind::FlutterSplit, "flutter-ai"),
-        (PresetKind::MultiService, "multi-service-dev"),
-        (PresetKind::DistributedAi, "distributed-llm-mesh"),
-        (PresetKind::Custom, "custom-mesh"),
-    ] {
-        app.load_preset(preset);
-        assert_eq!(app.graph.active_preset, preset);
-        assert_eq!(app.graph.project_name, expected_project);
-        let out = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
-        assert!(!out.shapes.is_empty());
-    }
+async fn tc_hdr_02_save_mesh_and_delete_machine_and_module() {
+    let Ok(tmp_dir) = tempfile::tempdir() else {
+        panic!("tempdir failed");
+    };
+    let handle = tokio::runtime::Handle::current();
+    let Ok(ctrl) = spawn_mesh_controller(&handle) else {
+        panic!("spawn_mesh_controller should succeed");
+    };
+    let ctx = Context::default();
+    theme::apply_stitch_theme(&ctx);
+    let mut app = RsnmApp::new_with_controller_and_dir(ctrl, Some(tmp_dir.path().to_path_buf()));
+
+    // Add a remote device card + modules on both nodes, wire edges, and save mesh to disk.
+    let remote_id = NodeId::new("node-win-rx580");
+    app.graph.nodes.push(NodeCard {
+        id: remote_id.clone(),
+        name: "MyPc".to_owned(),
+        address: "192.168.1.17:47470".to_owned(),
+        os: OsKind::Windows,
+        is_local: false,
+        position: [560.0, 140.0],
+        state: NodeConnectionState::Offline,
+    });
+    let ide_mod = app.palette[0].instantiate(NodeId::new("node-local"));
+    let emu_mod = app.palette[2].instantiate(remote_id.clone());
+    let emu_id = emu_mod.id.clone();
+    app.graph.modules.push(ide_mod);
+    app.graph.modules.push(emu_mod);
+    app.graph.auto_wire_edges();
+    assert!(app.save_mesh_as("rx580-lab"));
+    assert!(!app.mesh_dirty);
+    let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
+
+    // Reload into a brand-new RsnmApp from the same directory -> saved mesh restores cleanly!
+    let Ok(ctrl2) = spawn_mesh_controller(&handle) else {
+        panic!("second controller failed");
+    };
+    let mut restored =
+        RsnmApp::new_with_controller_and_dir(ctrl2, Some(tmp_dir.path().to_path_buf()));
+    assert_eq!(restored.graph.project_name, "rx580-lab");
+    assert_eq!(restored.graph.nodes.len(), 2);
+    assert_eq!(restored.graph.modules.len(), 2);
+    assert!(!restored.graph.edges.is_empty());
+
+    // Delete a module from the remote device card
+    assert!(restored.remove_module(&emu_id));
+    assert_eq!(restored.graph.modules.len(), 1);
+    assert!(restored.graph.edges.is_empty());
+
+    // Local host card cannot be deleted; remote card deletes cleanly
+    assert!(!restored.remove_machine(&NodeId::new("node-local")));
+    assert_eq!(restored.graph.nodes.len(), 2);
+    assert!(restored.remove_machine(&remote_id));
+    assert_eq!(restored.graph.nodes.len(), 1);
+    let _ = render_frame(&mut restored, &ctx, Vec2::new(1440.0, 900.0), 1.0);
 }
 
 #[tokio::test]
@@ -181,7 +223,6 @@ async fn tc_hdr_04_add_node_modal_invalid_then_valid_ip() {
 #[tokio::test]
 async fn tc_hdr_05_start_and_stop_mesh_session() {
     let (mut app, ctx) = new_headless_app();
-    app.load_preset(PresetKind::Custom);
     let mut m = app.palette[0].instantiate(NodeId::new("node-local"));
     m.command = "sh -c 'echo session-running; sleep 10'".to_owned();
     m.required_toolchain = None;
@@ -278,7 +319,6 @@ async fn tc_cnv_01_to_09_canvas_interactions_auto_edges_warnings_and_reconnect()
     let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
 
     // TC-CNV-02 & TC-CNV-09: Empty remote canvas CTA + live local telemetry render
-    app.load_preset(PresetKind::Custom);
     let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
     assert!(app.snapshot.telemetry.contains_key(&NodeId::new("node-local")));
 
@@ -428,6 +468,9 @@ async fn tc_cnv_01_to_09_canvas_interactions_auto_edges_warnings_and_reconnect()
 #[tokio::test]
 async fn tc_ins_01_to_05_inspector_contexts_sdk_ports_limits_and_clear_cache() {
     let (mut app, ctx) = new_headless_app();
+    let mut ide = app.palette[0].instantiate(NodeId::new("node-local"));
+    ide.id = "mod-flutter-ide".to_owned();
+    app.graph.modules.push(ide);
 
     // TC-INS-01: Switch Node -> Module -> Edge cleanly
     app.selection = Some(Selection::Machine(NodeId::new("node-local")));
@@ -604,14 +647,31 @@ async fn tc_drw_01_to_04_drawer_collapse_logs_tunnels_and_toolchains() {
 async fn tc_e2e_01_02_03_04_05_presets_resizing_hidpi_and_active_exit_guard() {
     let (mut app, ctx) = new_headless_app();
 
-    // TC-E2E-01: Flutter Split flow renders cleanly with ADB edge
-    app.load_preset(PresetKind::FlutterSplit);
+    // TC-E2E-01 & TC-E2E-02: Custom multi-node Flutter + AI topologies auto-wire edges cleanly
+    let remote = NodeId::new("node-remote-gpu");
+    app.graph.nodes.push(NodeCard {
+        id: remote.clone(),
+        name: "GPU Worker".to_owned(),
+        address: "192.168.1.40:47470".to_owned(),
+        os: OsKind::Windows,
+        is_local: false,
+        position: [560.0, 140.0],
+        state: NodeConnectionState::Ready,
+    });
+    app.graph
+        .modules
+        .push(app.palette[0].instantiate(NodeId::new("node-local")));
+    app.graph
+        .modules
+        .push(app.palette[2].instantiate(remote.clone()));
+    if let Some(llm_tpl) = app.palette.iter().find(|t| t.kind == ModuleKind::RemoteLlmServer).cloned() {
+        app.graph.modules.push(llm_tpl.instantiate(NodeId::new("node-local")));
+    }
+    if let Some(rpc_tpl) = app.palette.iter().find(|t| t.kind == ModuleKind::GpuRpcWorker).cloned() {
+        app.graph.modules.push(rpc_tpl.instantiate(remote));
+    }
+    app.graph.auto_wire_edges();
     assert!(app.graph.edges.iter().any(|e| e.protocol == TunnelProtocol::Adb));
-    let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
-
-    // TC-E2E-02: Distributed AI GPU Mesh flow renders cleanly with AI API + Llama RPC edges
-    app.load_preset(PresetKind::DistributedAi);
-    assert!(app.graph.edges.iter().any(|e| e.protocol == TunnelProtocol::AiApi));
     assert!(app.graph.edges.iter().any(|e| e.protocol == TunnelProtocol::LlamaRpc));
     let _ = render_frame(&mut app, &ctx, Vec2::new(1440.0, 900.0), 1.0);
 
@@ -672,7 +732,6 @@ async fn live_real_lan_pc_end_to_end() {
     let ctx = Context::default();
     theme::apply_stitch_theme(&ctx);
     let mut app = RsnmApp::new_with_controller(ctrl);
-    app.load_preset(PresetKind::Custom);
 
     // 1. Wait for zero-config LAN mDNS discovery inside the real GUI controller.
     let mut discovered = None;

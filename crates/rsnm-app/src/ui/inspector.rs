@@ -559,15 +559,12 @@ fn render_module_inspector(app: &mut RsnmApp, ui: &mut Ui, module_id: &str) {
     }
 
     if remove_requested {
-        app.graph.modules.remove(idx);
-        app.graph
-            .edges
-            .retain(|e| e.from_module_id != module_id && e.to_module_id != module_id);
-        app.selection = None;
-        changed = true;
+        app.remove_module(module_id);
+        return;
     }
 
     if changed {
+        app.mesh_dirty = true;
         app.recompute_validation();
     }
 }
@@ -731,6 +728,15 @@ fn render_machine_inspector(app: &mut RsnmApp, ui: &mut Ui, node_id: &NodeId) {
             app.add_machine_modal.address = node.address;
             app.add_machine_modal.replace_slot_id = Some(node_id.clone());
             app.add_machine_modal.status_msg = None;
+        }
+    }
+
+    if !node.is_local {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        if theme::destructive_button(ui, "Remove Machine from Mesh").clicked() {
+            app.remove_machine(node_id);
         }
     }
 }

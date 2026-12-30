@@ -2,7 +2,7 @@
 
 use egui::epaint::CornerRadius;
 use egui::{Margin, RichText, Sense, Stroke, Ui, Vec2};
-use rsnm_protocol::{NodeConnectionState, PresetKind};
+use rsnm_protocol::NodeConnectionState;
 
 use crate::app::RsnmApp;
 use crate::controller::ControllerCommand;
@@ -12,13 +12,12 @@ use crate::theme;
 /// Renders the 48px top header bar.
 pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
     let total_width = ui.available_width();
-    let show_presets = total_width >= 980.0;
-    let show_cluster_pill = total_width >= 1320.0;
+    let show_cluster_pill = total_width >= 1040.0;
 
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
 
-        // === Left: Logo + Project Selector + Preset Pills ===
+        // === Left: Logo + Saved Mesh Switcher + Save Mesh ===
         let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
         ui.painter().rect_filled(
             logo_rect,
@@ -41,10 +40,13 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
 
         vertical_divider(ui, 18.0);
 
-        // Project Selector Dropdown (TC-HDR-01)
+        // Saved Mesh Switcher Dropdown (+ New Mesh / Save As)
         let current_project = app.graph.project_name.clone();
         let project_names: Vec<String> = app.saved_projects.keys().cloned().collect();
         let mut switch_to: Option<String> = None;
+        let mut open_new_mesh = false;
+        let mut open_save_as = false;
+        let mut delete_current_mesh = false;
 
         egui::Frame::NONE
             .fill(theme::SURFACE_CONTAINER)
@@ -57,6 +59,8 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                     let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                     let dot_col = if app.snapshot.session_active {
                         theme::STATUS_RUNNING
+                    } else if app.mesh_dirty {
+                        theme::STATUS_WARNING
                     } else {
                         theme::PRIMARY
                     };
@@ -67,13 +71,43 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
                                 .font(theme::mono_font(12.0))
                                 .color(theme::ON_SURFACE),
                         )
-                        .width(126.0)
+                        .width(136.0)
                         .show_ui(ui, |ui| {
                             for name in &project_names {
                                 let selected = name == &current_project;
                                 if ui.selectable_label(selected, name).clicked() && !selected {
                                     switch_to = Some(name.clone());
                                 }
+                            }
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new("+ New Blank Mesh...").color(theme::SECONDARY),
+                                )
+                                .clicked()
+                            {
+                                open_new_mesh = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new("Save Mesh As...").color(theme::ON_SURFACE),
+                                )
+                                .clicked()
+                            {
+                                open_save_as = true;
+                            }
+                            if project_names.len() > 1
+                                && ui
+                                    .selectable_label(
+                                        false,
+                                        RichText::new("Delete Current Mesh")
+                                            .color(theme::ON_STATUS_ERROR),
+                                    )
+                                    .clicked()
+                            {
+                                delete_current_mesh = true;
                             }
                         });
                 });
@@ -82,51 +116,37 @@ pub fn show(app: &mut RsnmApp, ui: &mut Ui) {
         if let Some(target_proj) = switch_to {
             app.switch_project(&target_proj);
         }
-
-        // Segmented Preset Pills (responsive, hidden on narrow tiled windows < 980px)
-        if show_presets {
-            egui::Frame::NONE
-                .fill(theme::SURFACE_LOWEST)
-                .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::same(2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for preset in [
-                            PresetKind::FlutterSplit,
-                            PresetKind::MultiService,
-                            PresetKind::DistributedAi,
-                            PresetKind::Custom,
-                        ] {
-                            let active = app.graph.active_preset == preset;
-                            let btn = egui::Button::new(
-                                RichText::new(preset.label())
-                                    .font(theme::ui_font(11.5))
-                                    .color(if active {
-                                        theme::ON_SURFACE
-                                    } else {
-                                        theme::ON_SURFACE_MUTED
-                                    }),
-                            )
-                            .fill(if active {
-                                theme::SURFACE_HIGH
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(0.0, 22.0));
-
-                            if ui.add(btn).clicked() && !active {
-                                app.load_preset(preset);
-                            }
-                        }
-                    });
-                });
+        if delete_current_mesh {
+            let name = app.graph.project_name.clone();
+            app.delete_saved_mesh(&name);
+        }
+        if open_new_mesh {
+            app.save_mesh_modal.open = true;
+            app.save_mesh_modal.create_blank = true;
+            app.save_mesh_modal.name = String::new();
+            app.save_mesh_modal.error_msg = None;
+        }
+        if open_save_as {
+            app.save_mesh_modal.open = true;
+            app.save_mesh_modal.create_blank = false;
+            app.save_mesh_modal.name = app.graph.project_name.clone();
+            app.save_mesh_modal.error_msg = None;
         }
 
-        // === Center: Cluster Telemetry Summary Pill ===
+        // Save Mesh Button (persists to ~/.rsnm/meshes/<name>.toml)
+        let save_label = if app.mesh_dirty {
+            "Save Mesh •"
+        } else {
+            "Save Mesh"
+        };
+        if theme::secondary_button(ui, save_label)
+            .on_hover_text("Save current mesh topology to ~/.rsnm/meshes/ (Ctrl+S)")
+            .clicked()
+        {
+            app.save_current_mesh();
+        }
+
+        // === Right: Session Actions + Cluster Telemetry Summary Pill ===
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 

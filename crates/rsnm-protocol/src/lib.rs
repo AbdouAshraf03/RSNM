@@ -23,7 +23,7 @@ pub use error::ProtocolError;
 pub use graph::{
     ExecutionPlan, ExecutionStep, MeshGraph, ModuleCategory, ModuleInstance, ModuleKind,
     ModuleStatus, NodeCard, NodeConnectionState, PortMapping, PresetKind, TunnelEdge,
-    ValidationIssue, ValidationSeverity, load_builtin_preset, plan_execution,
+    ValidationIssue, ValidationSeverity, plan_execution,
 };
 pub use rpc::{
     LogEvent, LogStream, MAX_FRAME_BYTES, PeerSummary, ResourceLimits, RpcRequest, RpcResponse,

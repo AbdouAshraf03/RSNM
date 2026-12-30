@@ -12,10 +12,11 @@ use crate::controller::ControllerCommand;
 use crate::state::PaletteTemplate;
 use crate::theme;
 
-/// Renders active modals (`Add Machine`, `Custom Command`, Clear Cache, Active-Session Exit).
+/// Renders active modals (`Add Machine`, `Custom Command`, `Save/New Mesh`, Clear Cache, Exit).
 pub fn show(app: &mut RsnmApp, ctx: &Context) {
     show_add_machine_modal(app, ctx);
     show_custom_command_modal(app, ctx);
+    show_save_mesh_modal(app, ctx);
     show_clear_cache_confirm(app, ctx);
     show_exit_confirm(app, ctx);
 }
@@ -253,6 +254,7 @@ fn pair_and_add_if_needed(
                 position: [140.0 + offset, 120.0 + offset],
                 state: NodeConnectionState::Offline,
             });
+            app.mesh_dirty = true;
             new_id
         }
     };
@@ -440,4 +442,86 @@ fn show_exit_confirm(app: &mut RsnmApp, ctx: &Context) {
             }
         });
     });
+}
+
+fn show_save_mesh_modal(app: &mut RsnmApp, ctx: &Context) {
+    if !app.save_mesh_modal.open {
+        return;
+    }
+
+    let title = if app.save_mesh_modal.create_blank {
+        "Create New Mesh"
+    } else {
+        "Save Mesh As"
+    };
+    let mut open = app.save_mesh_modal.open;
+    let mut submit = false;
+
+    egui::Window::new(
+        RichText::new(title)
+            .font(theme::headline_font(15.0))
+            .color(theme::ON_SURFACE),
+    )
+    .open(&mut open)
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .fixed_size(Vec2::new(380.0, 150.0))
+    .show(ctx, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(
+            RichText::new("Mesh Name (saved to ~/.rsnm/meshes/<name>.toml)")
+                .font(theme::ui_font(11.5))
+                .color(theme::ON_SURFACE_MUTED),
+        );
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut app.save_mesh_modal.name)
+                .hint_text("e.g. home-lab")
+                .font(theme::mono_font(12.5))
+                .desired_width(f32::INFINITY),
+        );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            submit = true;
+        }
+        if let Some(err) = &app.save_mesh_modal.error_msg {
+            ui.label(
+                RichText::new(err)
+                    .font(theme::ui_font(11.5))
+                    .color(theme::ON_STATUS_ERROR),
+            );
+        }
+        ui.add_space(4.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn_lbl = if app.save_mesh_modal.create_blank {
+                "Create & Save"
+            } else {
+                "Save Mesh"
+            };
+            if theme::primary_button(ui, btn_lbl).clicked() {
+                submit = true;
+            }
+            if theme::secondary_button(ui, "Cancel").clicked() {
+                app.save_mesh_modal.open = false;
+            }
+        });
+    });
+
+    if submit {
+        let name = app.save_mesh_modal.name.trim().to_owned();
+        if name.is_empty() {
+            app.save_mesh_modal.error_msg = Some("Mesh name cannot be empty".to_owned());
+        } else {
+            let ok = if app.save_mesh_modal.create_blank {
+                app.create_new_mesh(&name)
+            } else {
+                app.save_mesh_as(&name)
+            };
+            if ok {
+                app.save_mesh_modal.open = false;
+                app.save_mesh_modal.error_msg = None;
+            }
+        }
+    } else if !open {
+        app.save_mesh_modal.open = false;
+    }
 }

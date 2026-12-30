@@ -46,6 +46,9 @@ pub enum ControllerCommand {
         token: String,
         slot_node_id: Option<NodeId>,
     },
+    RemovePeer {
+        node_id: NodeId,
+    },
     TestConnection {
         node_id: NodeId,
     },
@@ -457,6 +460,38 @@ async fn handle_command(
                     );
                 }
             }
+        }
+        ControllerCommand::RemovePeer { node_id } => {
+            if node_id == local_slot {
+                return;
+            }
+            {
+                let mut cfg_guard = peer_configs.lock().await;
+                cfg_guard.remove(&node_id);
+            }
+            let removed_client = {
+                let mut guard = peers.lock().await;
+                guard.remove(&node_id).map(|(c, _)| c)
+            };
+            if let Some(client) = removed_client {
+                let _ = tokio::time::timeout(Duration::from_secs(2), client.stop_all()).await;
+                client.close();
+            }
+            snap_tx.send_modify(|s| {
+                s.peer_states.remove(&node_id);
+                s.peer_addresses.remove(&node_id);
+                s.peer_names.remove(&node_id);
+                s.telemetry.remove(&node_id);
+            });
+            emit_ui_log(
+                log_tx,
+                &local_slot,
+                agent.display_name(),
+                "mesh",
+                "rsnm-mesh",
+                ModuleCategory::AppDebug,
+                format!("Removed machine '{node_id}' from mesh"),
+            );
         }
         ControllerCommand::TestConnection { node_id } => {
             if node_id == local_slot {
