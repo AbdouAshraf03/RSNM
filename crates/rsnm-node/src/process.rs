@@ -422,12 +422,14 @@ fn attach_windows_job_object(
         .context("child process missing Win32 handle")?;
 
     // SAFETY: Creating an unnamed Win32 Job Object with default security attributes is safe.
+    #[expect(unsafe_code, reason = "Win32 CreateJobObjectW requires FFI call")]
     let job: HANDLE = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job.is_null() {
         bail!("CreateJobObjectW failed: {}", std::io::Error::last_os_error());
     }
 
     // SAFETY: Zero-initialized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a valid C POD struct.
+    #[expect(unsafe_code, reason = "Zero-initializing Win32 C POD struct requires unsafe")]
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if let Some(mem_mb) = limits.max_memory_mb {
@@ -437,6 +439,7 @@ fn attach_windows_job_object(
     }
 
     // SAFETY: `job` is a valid handle and `info` points to a properly sized POD struct.
+    #[expect(unsafe_code, reason = "Win32 SetInformationJobObject requires FFI call")]
     let ok_set = unsafe {
         SetInformationJobObject(
             job,
@@ -449,6 +452,7 @@ fn attach_windows_job_object(
     if ok_set == 0 {
         let err = std::io::Error::last_os_error();
         // SAFETY: Closing our newly created handle on error path prevents handle leak.
+        #[expect(unsafe_code, reason = "Win32 CloseHandle cleanup requires FFI call")]
         unsafe {
             let _ = CloseHandle(job);
         }
@@ -456,10 +460,12 @@ fn attach_windows_job_object(
     }
 
     // SAFETY: `job` and `raw_proc` are valid Win32 handles owned by this process.
+    #[expect(unsafe_code, reason = "Win32 AssignProcessToJobObject requires FFI call")]
     let ok_assign = unsafe { AssignProcessToJobObject(job, raw_proc as HANDLE) };
     if ok_assign == 0 {
         let err = std::io::Error::last_os_error();
         // SAFETY: Closing our newly created handle on error path prevents handle leak.
+        #[expect(unsafe_code, reason = "Win32 CloseHandle cleanup requires FFI call")]
         unsafe {
             let _ = CloseHandle(job);
         }
