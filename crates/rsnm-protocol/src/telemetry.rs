@@ -15,6 +15,7 @@ pub enum OsKind {
     #[default]
     Linux,
     MacOs,
+    Android,
     Unknown,
 }
 
@@ -24,6 +25,8 @@ impl OsKind {
     pub const fn current() -> Self {
         if cfg!(target_os = "windows") {
             Self::Windows
+        } else if cfg!(target_os = "android") {
+            Self::Android
         } else if cfg!(target_os = "linux") {
             Self::Linux
         } else if cfg!(target_os = "macos") {
@@ -40,6 +43,7 @@ impl OsKind {
             Self::Windows => "Win",
             Self::Linux => "Linux",
             Self::MacOs => "macOS",
+            Self::Android => "Android",
             Self::Unknown => "Unknown",
         }
     }

@@ -33,6 +33,16 @@ pub enum DrawerTab {
     ToolchainsWorkloads,
 }
 
+/// Active screen tab when running on compact mobile displays (e.g. Android phone `< 760dp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MobileTab {
+    #[default]
+    Mesh,
+    Modules,
+    Inspector,
+    Logs,
+}
+
 /// Category filter pills inside the Unified Logs drawer tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogFilter {

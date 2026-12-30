@@ -75,6 +75,19 @@ pub fn paint_os_icon(painter: &Painter, rect: Rect, os: OsKind, is_mini: bool, c
                 painter.rect_filled(pane, 1.0, color);
             }
         }
+        OsKind::Android => {
+            // Smartphone silhouette with indicator dot
+            let phone = Rect::from_min_max(
+                rect.min + Vec2::new(rect.width() * 0.22, rect.height() * 0.06),
+                rect.max - Vec2::new(rect.width() * 0.22, rect.height() * 0.06),
+            );
+            painter.rect_stroke(phone, 2.5, Stroke::new(1.3_f32, color), egui::StrokeKind::Middle);
+            painter.circle_filled(
+                Pos2::new(phone.center().x, phone.max.y - phone.height() * 0.16),
+                1.2,
+                color,
+            );
+        }
         OsKind::Linux | OsKind::MacOs | OsKind::Unknown => {
             // Terminal window `>_`
             painter.rect_stroke(rect.shrink(0.5), 2.0, Stroke::new(1.3_f32, color), egui::StrokeKind::Middle);

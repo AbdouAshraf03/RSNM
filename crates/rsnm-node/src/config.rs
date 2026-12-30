@@ -24,9 +24,19 @@ pub struct NodePaths {
 
 impl NodePaths {
     /// Resolves the default `~/.rsnm/` layout for the current user.
+    ///
+    /// Honors `RSNM_DATA_DIR` first (used on Android internal storage and custom deployments),
+    /// then falls back to `~/.rsnm`, and finally `<temp_dir>/rsnm` when `HOME` is unset.
     pub fn default_home() -> Result<Self> {
-        let home = dirs::home_dir().context("unable to locate user home directory")?;
-        Self::from_root(home.join(".rsnm"))
+        if let Some(override_dir) = std::env::var_os("RSNM_DATA_DIR")
+            && !override_dir.is_empty()
+        {
+            return Self::from_root(PathBuf::from(override_dir));
+        }
+        let root = dirs::home_dir()
+            .map(|h| h.join(".rsnm"))
+            .unwrap_or_else(|| std::env::temp_dir().join("rsnm"));
+        Self::from_root(root)
     }
 
     /// Creates a [`NodePaths`] layout anchored at `root` and ensures subdirectories exist.

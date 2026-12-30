@@ -115,6 +115,7 @@ impl MdnsDiscovery {
                                 "Win" => OsKind::Windows,
                                 "Linux" => OsKind::Linux,
                                 "macOS" => OsKind::MacOs,
+                                "Android" => OsKind::Android,
                                 _ => OsKind::Unknown,
                             };
                             let gpu_label = props

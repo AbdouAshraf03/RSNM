@@ -262,9 +262,52 @@ fn render_palette_card(app: &mut RsnmApp, ui: &mut Ui, tpl: &PaletteTemplate) {
         app.dragging = Some(DragPayload::PaletteTemplate(tpl.clone()));
     }
 
+    // On mobile/touch screens (< 760dp), tapping a module assigns it directly to the selected machine.
+    let is_mobile = ui.ctx().screen_rect().width() < 760.0;
+    if is_mobile && response.clicked() {
+        let target_node = match &app.selection {
+            Some(crate::state::Selection::Machine(id)) => Some(id.clone()),
+            Some(crate::state::Selection::Module(mid)) => app
+                .graph
+                .modules
+                .iter()
+                .find(|m| &m.id == mid)
+                .map(|m| m.assigned_node_id.clone()),
+            _ => app
+                .graph
+                .nodes
+                .iter()
+                .find(|n| !n.is_local)
+                .or_else(|| app.graph.nodes.first())
+                .map(|n| n.id.clone()),
+        };
+        if let Some(node_id) = target_node {
+            let target_name = app
+                .graph
+                .nodes
+                .iter()
+                .find(|n| n.id == node_id)
+                .map_or_else(|| "node".to_owned(), |n| n.name.clone());
+            let instance = tpl.instantiate(node_id);
+            let new_id = instance.id.clone();
+            app.graph.modules.push(instance);
+            app.graph.auto_wire_edges();
+            app.selection = Some(crate::state::Selection::Module(new_id));
+            app.inspector_tab = crate::state::InspectorTab::Module;
+            app.mobile_tab = crate::state::MobileTab::Mesh;
+            app.mesh_dirty = true;
+            app.recompute_validation();
+            app.status_toast = Some(format!("Added '{}' to {}", tpl.name, target_name));
+        }
+    }
+
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 
-    response.on_hover_text("Drag onto any Machine Card on the topology canvas");
+    response.on_hover_text(if is_mobile {
+        "Tap to assign onto selected Machine Card"
+    } else {
+        "Drag onto any Machine Card on the topology canvas"
+    });
 }

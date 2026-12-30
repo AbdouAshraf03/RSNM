@@ -3064,9 +3064,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsnm-android"
+version = "0.1.0"
+dependencies = [
+ "android-activity",
+ "rsnm-app",
+]
+
+[[package]]
 name = "rsnm-app"
 version = "0.1.0"
 dependencies = [
+ "android-activity",
  "anyhow",
  "chrono",
  "eframe",
@@ -3106,7 +3115,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
  "windows 0.58.0",

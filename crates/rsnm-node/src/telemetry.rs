@@ -1,5 +1,6 @@
 //! Real-time hardware and GPU telemetry collector (`sysinfo` + `nvml-wrapper` with safe fallback).
 
+#[cfg(not(target_os = "android"))]
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,8 +15,10 @@ use crate::config::NodePaths;
 use crate::toolchain::ToolchainManager;
 
 /// Cached NVML initialization attempt (dynamically loads `libnvidia-ml` / `nvml.dll` at runtime).
+#[cfg(not(target_os = "android"))]
 static NVML_INSTANCE: OnceLock<Option<nvml_wrapper::Nvml>> = OnceLock::new();
 
+#[cfg(not(target_os = "android"))]
 fn nvml() -> Option<&'static nvml_wrapper::Nvml> {
     NVML_INSTANCE
         .get_or_init(|| nvml_wrapper::Nvml::init().ok())
@@ -120,6 +123,7 @@ pub fn spawn_telemetry_sampler(
 /// Queries NVIDIA GPUs via NVML with graceful fallback to OS-level detection or `None`.
 #[must_use]
 pub fn probe_gpu() -> Option<GpuTelemetry> {
+    #[cfg(not(target_os = "android"))]
     if let Some(nvml) = nvml()
         && let Ok(device) = nvml.device_by_index(0)
     {
@@ -538,7 +542,26 @@ fn probe_os_fallback_gpu() -> Option<GpuTelemetry> {
     windows_gpu::probe_windows_gpu()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "android")]
+fn probe_os_fallback_gpu() -> Option<GpuTelemetry> {
+    // Best-effort read of Qualcomm Adreno sysfs (permitted on some Android builds).
+    if let Ok(model) = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_model") {
+        let name = model.trim().to_owned();
+        if !name.is_empty() {
+            return Some(GpuTelemetry {
+                name,
+                vendor: GpuVendor::None,
+                utilization_pct: 0.0,
+                vram_used_mb: 0,
+                vram_total_mb: 0,
+                cuda_available: false,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
 fn probe_os_fallback_gpu() -> Option<GpuTelemetry> {
     None
 }

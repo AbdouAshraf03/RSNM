@@ -4,6 +4,7 @@ members = [
     "crates/rsnm-protocol",
     "crates/rsnm-node",
     "crates/rsnm-app",
+    "crates/rsnm-android",
 ]
 
 [workspace.package]
@@ -23,7 +24,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 dirs = "6.0"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.31"
 flate2 = "1.1"
 hex = "0.4"

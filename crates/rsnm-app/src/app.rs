@@ -13,8 +13,8 @@ use rsnm_protocol::{
 use crate::controller::{ControllerCommand, ControllerHandle, ControllerSnapshot};
 use crate::state::{
     AddMachineModal, CanvasCamera, ConfirmDialogs, CustomCommandModal, DragPayload, DrawerTab,
-    InspectorFormState, InspectorTab, LogFilter, PaletteTemplate, SaveMeshModal, Selection,
-    default_palette_templates,
+    InspectorFormState, InspectorTab, LogFilter, MobileTab, PaletteTemplate, SaveMeshModal,
+    Selection, default_palette_templates,
 };
 use crate::{storage, theme, ui};
 
@@ -37,6 +37,7 @@ pub struct RsnmApp {
     pub inspector_form: InspectorFormState,
     pub drawer_tab: DrawerTab,
     pub drawer_collapsed: bool,
+    pub mobile_tab: MobileTab,
     pub log_filter: LogFilter,
     pub log_node_filter: Option<String>,
     pub log_module_filter: Option<String>,
@@ -73,6 +74,18 @@ impl RsnmApp {
         theme::apply_stitch_theme(&cc.egui_ctx);
         let dir = storage::default_meshes_dir().ok();
         Self::new_with_controller_and_dir(controller, dir)
+    }
+
+    /// Initializes the Stitch-themed app anchored at an explicit writable data directory (Android).
+    #[cfg(target_os = "android")]
+    #[must_use]
+    pub fn new_with_data_dir(
+        cc: &eframe::CreationContext<'_>,
+        controller: ControllerHandle,
+        data_dir: PathBuf,
+    ) -> Self {
+        theme::apply_stitch_theme(&cc.egui_ctx);
+        Self::new_with_controller_and_dir(controller, Some(data_dir.join("meshes")))
     }
 
     /// Initializes [`RsnmApp`] state without requiring an OS window (used by headless UI tests).
@@ -135,6 +148,7 @@ impl RsnmApp {
             inspector_form: InspectorFormState::default(),
             drawer_tab: DrawerTab::UnifiedLogs,
             drawer_collapsed: false,
+            mobile_tab: MobileTab::Mesh,
             log_filter: LogFilter::All,
             log_node_filter: None,
             log_module_filter: None,
@@ -442,74 +456,80 @@ impl RsnmApp {
             self.confirm_dialogs.exit_while_active = true;
         }
 
-        // 1. TOP 48px HEADER BAR
-        egui::TopBottomPanel::top("top-header")
-            .exact_height(48.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::SURFACE_LOW)
-                    .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
-                    .inner_margin(Margin::symmetric(12, 6)),
-            )
-            .show(ctx, |ui| {
-                ui::top_bar::show(self, ui);
-            });
+        let is_mobile = ctx.screen_rect().width() < 760.0;
 
-        // 2. BOTTOM COLLAPSIBLE & RESIZABLE TELEMETRY DRAWER (TC-DRW-01)
-        let drawer_frame = egui::Frame::NONE
-            .fill(theme::SURFACE_LOW)
-            .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT));
-        if self.drawer_collapsed {
-            egui::TopBottomPanel::bottom("bottom-drawer")
-                .exact_height(36.0)
-                .resizable(false)
-                .frame(drawer_frame)
-                .show(ctx, |ui| {
-                    ui::drawer::show(self, ui);
-                });
+        if is_mobile {
+            self.render_mobile_layout(ctx);
         } else {
-            egui::TopBottomPanel::bottom("bottom-drawer")
-                .resizable(true)
-                .default_height(216.0)
-                .height_range(120.0..=420.0)
-                .frame(drawer_frame)
+            // 1. TOP 48px HEADER BAR
+            egui::TopBottomPanel::top("top-header")
+                .exact_height(48.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::SURFACE_LOW)
+                        .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
+                        .inner_margin(Margin::symmetric(12, 6)),
+                )
                 .show(ctx, |ui| {
-                    ui::drawer::show(self, ui);
+                    ui::top_bar::show(self, ui);
+                });
+
+            // 2. BOTTOM COLLAPSIBLE & RESIZABLE TELEMETRY DRAWER (TC-DRW-01)
+            let drawer_frame = egui::Frame::NONE
+                .fill(theme::SURFACE_LOW)
+                .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT));
+            if self.drawer_collapsed {
+                egui::TopBottomPanel::bottom("bottom-drawer")
+                    .exact_height(36.0)
+                    .resizable(false)
+                    .frame(drawer_frame)
+                    .show(ctx, |ui| {
+                        ui::drawer::show(self, ui);
+                    });
+            } else {
+                egui::TopBottomPanel::bottom("bottom-drawer")
+                    .resizable(true)
+                    .default_height(216.0)
+                    .height_range(120.0..=420.0)
+                    .frame(drawer_frame)
+                    .show(ctx, |ui| {
+                        ui::drawer::show(self, ui);
+                    });
+            }
+
+            // 3. LEFT 256px PROJECT MODULES PALETTE
+            egui::SidePanel::left("left-palette")
+                .exact_width(256.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::SURFACE_LOW)
+                        .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT)),
+                )
+                .show(ctx, |ui| {
+                    ui::palette::show(self, ui);
+                });
+
+            // 4. RIGHT 312px CONTEXTUAL INSPECTOR
+            egui::SidePanel::right("right-inspector")
+                .exact_width(312.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::SURFACE_LOW)
+                        .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT)),
+                )
+                .show(ctx, |ui| {
+                    ui::inspector::show(self, ui);
+                });
+
+            // 5. CENTER FLUID DOT-GRID TOPOLOGY CANVAS
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(theme::SURFACE_LOWEST))
+                .show(ctx, |ui| {
+                    ui::canvas::show(self, ui);
                 });
         }
-
-        // 3. LEFT 256px PROJECT MODULES PALETTE
-        egui::SidePanel::left("left-palette")
-            .exact_width(256.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::SURFACE_LOW)
-                    .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT)),
-            )
-            .show(ctx, |ui| {
-                ui::palette::show(self, ui);
-            });
-
-        // 4. RIGHT 312px CONTEXTUAL INSPECTOR
-        egui::SidePanel::right("right-inspector")
-            .exact_width(312.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::SURFACE_LOW)
-                    .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT)),
-            )
-            .show(ctx, |ui| {
-                ui::inspector::show(self, ui);
-            });
-
-        // 5. CENTER FLUID DOT-GRID TOPOLOGY CANVAS
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::SURFACE_LOWEST))
-            .show(ctx, |ui| {
-                ui::canvas::show(self, ui);
-            });
 
         // Modals (`+ Add Machine`, `+ Custom Command`, `Save / New Mesh`, Clear Cache, Exit)
         ui::modals::show(self, ctx);
@@ -551,6 +571,135 @@ impl RsnmApp {
 
         // Periodic UI refresh so live 2-second telemetry and logs paint immediately.
         ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Touch-friendly responsive mobile workbench for Android phones and narrow displays (`< 760dp`).
+    fn render_mobile_layout(&mut self, ctx: &Context) {
+        // 1. Compact 52px Mobile Top Header
+        egui::TopBottomPanel::top("mobile-header")
+            .exact_height(52.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::SURFACE_LOW)
+                    .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
+                    .inner_margin(Margin::symmetric(10, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (logo_r, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        logo_r,
+                        egui::CornerRadius::same(6),
+                        theme::PRIMARY.gamma_multiply(0.18),
+                    );
+                    theme::stroke_rect(
+                        ui.painter(),
+                        logo_r,
+                        6,
+                        theme::PRIMARY.gamma_multiply(0.45),
+                    );
+                    crate::icons::paint_mesh_logo(ui.painter(), logo_r.shrink(4.5), theme::PRIMARY);
+                    ui.label(
+                        egui::RichText::new("R.S.N.M")
+                            .font(theme::headline_font(14.5))
+                            .color(theme::ON_SURFACE),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if self.snapshot.session_active {
+                            if theme::destructive_button(ui, "■ Stop").clicked() {
+                                self.controller.send(ControllerCommand::StopAll);
+                            }
+                        } else if theme::primary_button(ui, "▶ Start").clicked() {
+                            self.recompute_validation();
+                            self.controller.send(ControllerCommand::StartSession {
+                                graph: self.graph.clone(),
+                            });
+                        }
+
+                        if theme::secondary_button(ui, "+ Node").clicked() {
+                            self.add_machine_modal.open = true;
+                            self.add_machine_modal.replace_slot_id = None;
+                            self.add_machine_modal.status_msg = None;
+                        }
+
+                        let save_lbl = if self.mesh_dirty { "Save •" } else { "Save" };
+                        if theme::secondary_button(ui, save_lbl).clicked() {
+                            self.save_current_mesh();
+                        }
+                    });
+                });
+            });
+
+        // 2. Touch-Friendly 54px Bottom Navigation Bar
+        egui::TopBottomPanel::bottom("mobile-nav")
+            .exact_height(54.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::SURFACE_LOW)
+                    .stroke(Stroke::new(1.0_f32, theme::OUTLINE_VARIANT))
+                    .inner_margin(Margin::symmetric(6, 6)),
+            )
+            .show(ctx, |ui| {
+                let tab_w = ((ui.available_width() - 18.0) * 0.25).max(64.0);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (tab, label) in [
+                        (MobileTab::Mesh, "Mesh"),
+                        (MobileTab::Modules, "Modules"),
+                        (MobileTab::Inspector, "Inspect"),
+                        (MobileTab::Logs, "Logs"),
+                    ] {
+                        let active = self.mobile_tab == tab;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .font(theme::ui_font(12.5))
+                                .color(if active {
+                                    theme::ON_SURFACE
+                                } else {
+                                    theme::ON_SURFACE_MUTED
+                                }),
+                        )
+                        .fill(if active {
+                            theme::PRIMARY.gamma_multiply(0.24)
+                        } else {
+                            theme::SURFACE_CONTAINER
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active {
+                                theme::PRIMARY
+                            } else {
+                                theme::OUTLINE_VARIANT
+                            },
+                        ))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .min_size(egui::Vec2::new(tab_w, 40.0));
+                        if ui.add(btn).clicked() {
+                            self.mobile_tab = tab;
+                        }
+                    }
+                });
+            });
+
+        // 3. Full-Bleed Active Mobile View
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(match self.mobile_tab {
+                MobileTab::Mesh => theme::SURFACE_LOWEST,
+                _ => theme::SURFACE_LOW,
+            }))
+            .show(ctx, |ui| match self.mobile_tab {
+                MobileTab::Mesh => ui::canvas::show(self, ui),
+                MobileTab::Modules => ui::palette::show(self, ui),
+                MobileTab::Inspector => ui::inspector::show(self, ui),
+                MobileTab::Logs => {
+                    self.drawer_collapsed = false;
+                    ui::drawer::show(self, ui);
+                }
+            });
     }
 }
 

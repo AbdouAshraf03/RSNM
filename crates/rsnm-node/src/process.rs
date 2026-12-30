@@ -376,7 +376,7 @@ fn configure_unix_isolation(cmd: &mut Command, limits: ResourceLimits) {
                 return Err(std::io::Error::last_os_error());
             }
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 // Ensure kernel sends SIGTERM if the parent `rsnm-node` process dies unexpectedly.
                 let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);

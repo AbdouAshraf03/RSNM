@@ -692,6 +692,18 @@ async fn tc_e2e_01_02_03_04_05_presets_resizing_hidpi_and_active_exit_guard() {
         assert!(!out.shapes.is_empty());
     }
 
+    // Android / Mobile responsive portrait mode (390x844) across all 4 touch navigation tabs
+    for tab in [
+        crate::state::MobileTab::Mesh,
+        crate::state::MobileTab::Modules,
+        crate::state::MobileTab::Inspector,
+        crate::state::MobileTab::Logs,
+    ] {
+        app.mobile_tab = tab;
+        let out = render_frame(&mut app, &ctx, Vec2::new(390.0, 844.0), 2.0);
+        assert!(!out.shapes.is_empty());
+    }
+
     // TC-E2E-05: Close Window During Active Session triggers CancelClose & Confirmation Dialog
     app.snapshot.session_active = true;
     app.snapshot.running_modules.insert("mod-active-test".to_owned());

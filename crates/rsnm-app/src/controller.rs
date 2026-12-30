@@ -113,7 +113,15 @@ impl Drop for ControllerHandle {
 
 /// Starts the embedded local `NodeAgent` and background mesh controller inside the Tokio runtime.
 pub fn spawn_mesh_controller(runtime: &tokio::runtime::Handle) -> Result<ControllerHandle> {
-    spawn_mesh_controller_inner(runtime, !cfg!(test))
+    spawn_mesh_controller_inner(runtime, !cfg!(test), None)
+}
+
+/// Starts the embedded local `NodeAgent` anchored at an explicit writable directory (used on Android).
+pub fn spawn_mesh_controller_at(
+    runtime: &tokio::runtime::Handle,
+    data_dir: PathBuf,
+) -> Result<ControllerHandle> {
+    spawn_mesh_controller_inner(runtime, true, Some(data_dir))
 }
 
 #[cfg(test)]
@@ -121,18 +129,22 @@ pub(crate) fn spawn_mesh_controller_with_mdns(
     runtime: &tokio::runtime::Handle,
     enable_mdns: bool,
 ) -> Result<ControllerHandle> {
-    spawn_mesh_controller_inner(runtime, enable_mdns)
+    spawn_mesh_controller_inner(runtime, enable_mdns, None)
 }
 
 fn spawn_mesh_controller_inner(
     runtime: &tokio::runtime::Handle,
     enable_mdns: bool,
+    custom_data_dir: Option<PathBuf>,
 ) -> Result<ControllerHandle> {
     let cancel = CancellationToken::new();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControllerCommand>(64);
     let (log_tx, log_rx) = mpsc::channel::<LogEvent>(512);
 
-    let paths = NodePaths::default_home()?;
+    let paths = match custom_data_dir {
+        Some(dir) => NodePaths::from_root(dir)?,
+        None => NodePaths::default_home()?,
+    };
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| format!("Local — {}", OsKind::current().short_label()));
