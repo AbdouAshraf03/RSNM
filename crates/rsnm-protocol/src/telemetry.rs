@@ -86,23 +86,39 @@ impl GpuTelemetry {
         self.vram_total_mb >= 2048 || self.cuda_available
     }
 
-    /// Compact readout matching the Stitch card telemetry strip (e.g. `4070 • 6.2G`).
+    /// Compact readout matching the Stitch card telemetry strip (e.g. `4070 • 6.2G`, `RX 580 • 1.4G`).
     #[must_use]
     pub fn compact_label(&self) -> String {
         if self.vram_total_mb == 0 {
             return "None • 0G".to_owned();
         }
-        let short_name = self
+        let cleaned = self
             .name
             .replace("NVIDIA GeForce ", "")
             .replace("NVIDIA ", "")
             .replace("RTX ", "")
+            .replace("AMD Radeon (TM) ", "")
+            .replace("AMD Radeon(TM) ", "")
+            .replace("AMD Radeon ", "")
+            .replace("Radeon (TM) ", "")
+            .replace("Radeon(TM) ", "")
+            .replace("Radeon ", "")
             .replace("Intel(R) ", "")
-            .replace("AMD Radeon ", "");
-        let short_token = short_name
-            .split_whitespace()
-            .next()
-            .unwrap_or("GPU");
+            .replace(" Series", "")
+            .replace(" Graphics", "");
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        let short_token = match words.as_slice() {
+            [prefix, model, ..]
+                if matches!(
+                    prefix.to_ascii_uppercase().as_str(),
+                    "RX" | "GTX" | "ARC" | "PRO" | "HD" | "UHD" | "IRIS" | "VEGA"
+                ) =>
+            {
+                format!("{prefix} {model}")
+            }
+            [first, ..] => (*first).to_owned(),
+            [] => "GPU".to_owned(),
+        };
         let used_gb = self.vram_used_mb as f64 / 1024.0;
         format!("{short_token} • {used_gb:.1}G")
     }
@@ -170,5 +186,46 @@ impl HardwareTelemetry {
         } else {
             (gpu.vram_used_mb as f32 / gpu.vram_total_mb as f32).clamp(0.0, 1.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_label_and_dedicated_detection_handle_amd_rx580_and_nvidia() {
+        let rx580 = GpuTelemetry {
+            name: "Radeon RX 580 Series".to_owned(),
+            vendor: GpuVendor::Amd,
+            utilization_pct: 37.5,
+            vram_used_mb: 1536,
+            vram_total_mb: 8192,
+            cuda_available: false,
+        };
+        assert!(rx580.is_dedicated());
+        assert_eq!(rx580.compact_label(), "RX 580 • 1.5G");
+
+        let rx580_tm = GpuTelemetry {
+            name: "AMD Radeon (TM) RX 580".to_owned(),
+            vendor: GpuVendor::Amd,
+            utilization_pct: 12.0,
+            vram_used_mb: 2048,
+            vram_total_mb: 4096,
+            cuda_available: false,
+        };
+        assert!(rx580_tm.is_dedicated());
+        assert_eq!(rx580_tm.compact_label(), "RX 580 • 2.0G");
+
+        let rtx4070 = GpuTelemetry {
+            name: "NVIDIA GeForce RTX 4070".to_owned(),
+            vendor: GpuVendor::Nvidia,
+            utilization_pct: 55.0,
+            vram_used_mb: 6349,
+            vram_total_mb: 12288,
+            cuda_available: true,
+        };
+        assert!(rtx4070.is_dedicated());
+        assert_eq!(rtx4070.compact_label(), "4070 • 6.2G");
     }
 }
