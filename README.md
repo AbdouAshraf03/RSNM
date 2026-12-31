@@ -99,19 +99,6 @@ Outputs (standalone, no DLLs required):
 - `target/x86_64-pc-windows-msvc/release/rsnm-app.exe` — Native Windows GUI (`windows_subsystem = "windows"`)
 - `target/x86_64-pc-windows-msvc/release/rsnm-node.exe` — Headless Windows worker agent
 
-### 3. Android (ARM64 APK + Standalone CLI Node)
-
-Requires the Android SDK (`build-tools`, `platforms/android-34+`, and `ndk`) plus the `aarch64-linux-android` Rust target:
-
-```bash
-rustup target add aarch64-linux-android
-./scripts/build-android.sh
-```
-
-Outputs:
-- `target/android/rsnm-android-arm64.apk` — Signed, 4KB-aligned ARM64 Android APK (`adb install -r target/android/rsnm-android-arm64.apk`)
-- `target/aarch64-linux-android/release/rsnm-node` — Standalone ARM64 CLI worker for Termux or `adb push`
-
 ---
 
 ## Usage Guide
